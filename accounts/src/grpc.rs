@@ -1,8 +1,8 @@
 //! The account service as the game's lobby sees it.
 use crate::{mail::Purpose, Accounts, Error, Login};
 use erps_proto::v1::{self as pb, account_service_server::AccountService};
-use std::sync::Arc;
-use tonic::{Request, Response, Status};
+use std::{net::IpAddr, sync::Arc};
+use tonic::{metadata::MetadataMap, Request, Response, Status};
 use uuid::Uuid;
 
 /// Stable name of an error for the client, next to a text for developers.
@@ -20,13 +20,26 @@ pub trait Players: Send + Sync + 'static {
     /// The deletion is over, successful or not.
     async fn admit(&self, player: Uuid);
 }
+/// Finds out who is asking, given the peer of the connection. A proxy in between may name the
+/// real one in the metadata, which only the server's settings can say.
+pub type Source = Arc<dyn Fn(Option<IpAddr>, &MetadataMap) -> Option<IpAddr> + Send + Sync>;
+
 pub struct AccountGrpc {
     accounts: Arc<Accounts>,
     players: Arc<dyn Players>,
+    source: Source,
 }
 impl AccountGrpc {
-    pub fn new(accounts: Arc<Accounts>, players: Arc<dyn Players>) -> Self {
-        Self { accounts, players }
+    pub fn new(accounts: Arc<Accounts>, players: Arc<dyn Players>, source: Source) -> Self {
+        Self {
+            accounts,
+            players,
+            source,
+        }
+    }
+    fn source<T>(&self, request: &Request<T>) -> Option<IpAddr> {
+        let peer = request.remote_addr().map(|address| address.ip());
+        (self.source)(peer, request.metadata())
     }
 }
 
@@ -85,7 +98,7 @@ impl AccountService for AccountGrpc {
         &self,
         request: Request<pb::CodeRequest>,
     ) -> Result<Response<pb::CodeResponse>, Status> {
-        let source = request.remote_addr().map(|address| address.ip());
+        let source = self.source(&request);
         let request = request.into_inner();
         check(request.api.as_ref())?;
         let purpose = match pb::CodePurpose::try_from(request.purpose) {
@@ -104,7 +117,7 @@ impl AccountService for AccountGrpc {
         &self,
         request: Request<pb::NewPasswordRequest>,
     ) -> Result<Response<pb::LoginResponse>, Status> {
-        let source = request.remote_addr().map(|address| address.ip());
+        let source = self.source(&request);
         let r = request.into_inner();
         check(r.api.as_ref())?;
         let login = self
@@ -117,7 +130,7 @@ impl AccountService for AccountGrpc {
         &self,
         request: Request<pb::NewPasswordRequest>,
     ) -> Result<Response<pb::LoginResponse>, Status> {
-        let source = request.remote_addr().map(|address| address.ip());
+        let source = self.source(&request);
         let r = request.into_inner();
         check(r.api.as_ref())?;
         let (accounts, players) = (self.accounts.clone(), self.players.clone());
@@ -134,7 +147,7 @@ impl AccountService for AccountGrpc {
         &self,
         request: Request<pb::LoginRequest>,
     ) -> Result<Response<pb::LoginResponse>, Status> {
-        let source = request.remote_addr().map(|address| address.ip());
+        let source = self.source(&request);
         let r = request.into_inner();
         check(r.api.as_ref())?;
         let login = self.accounts.login(&r.email, &r.password, source).await?;
@@ -144,7 +157,7 @@ impl AccountService for AccountGrpc {
         &self,
         request: Request<pb::ChangePasswordRequest>,
     ) -> Result<Response<pb::LoginResponse>, Status> {
-        let source = request.remote_addr().map(|address| address.ip());
+        let source = self.source(&request);
         let r = request.into_inner();
         check(r.api.as_ref())?;
         let (accounts, players) = (self.accounts.clone(), self.players.clone());
@@ -178,7 +191,7 @@ impl AccountService for AccountGrpc {
         &self,
         request: Request<pb::DeleteAccountRequest>,
     ) -> Result<Response<pb::AccountResult>, Status> {
-        let source = request.remote_addr().map(|address| address.ip());
+        let source = self.source(&request);
         let r = request.into_inner();
         check(r.api.as_ref())?;
         let (accounts, players) = (self.accounts.clone(), self.players.clone());

@@ -50,6 +50,14 @@ pub struct ErpsConfig {
     pub mail_outbox_path: Option<String>,
     /// Mails sent per day at most, over all players.
     pub mails_per_day: u32,
+    /// Cost of one password check: memory and passes over it. The server measures at the start
+    /// how long that takes and warns outside of 100 to 300 ms.
+    pub password_memory_kib: u32,
+    pub password_passes: u32,
+    /// Addresses or ranges of proxies in front of this server. Only they are believed when
+    /// `proxy_header` names another address. Empty: nobody is.
+    pub trusted_proxies: Vec<String>,
+    pub proxy_header: String,
     /// 5v5 parties waiting this long may meet uneven teams without a rating bonus; 0 = never.
     /// `erps-sim premades` shows no shorter waits from it, so it is off.
     pub five_v_five_relax_seconds: u64,
@@ -109,7 +117,8 @@ impl Default for ErpsConfig {
             elo_provisional_matches: 10,
             elo_maximum_match_delta: 40,
             ready_timeout_seconds: 15,
-            placement_timeout_seconds: 15,
+            // Opening a match took 28 seconds on a fully loaded machine, 4 to 7 otherwise.
+            placement_timeout_seconds: 45,
             disconnect_grace_seconds: 30,
             reject_credit_penalty: 2,
             timeout_credit_penalty: 5,
@@ -130,6 +139,10 @@ impl Default for ErpsConfig {
             accounts_key_path: None,
             mail_outbox_path: None,
             mails_per_day: 500,
+            password_memory_kib: 64 * 1024,
+            password_passes: 3,
+            trusted_proxies: Vec::new(),
+            proxy_header: "x-forwarded-for".into(),
             five_v_five_relax_seconds: 0,
             five_v_five_rating_basis: Default::default(),
             leave_credit_penalty: 10,
@@ -171,6 +184,10 @@ pub enum ConfigError {
     DevelopmentOnly,
     #[error("player_auth = \"account\" needs accounts_path and accounts_key_path")]
     AccountFiles,
+    #[error("a public server needs at least password_memory_kib = 19456 and password_passes = 2")]
+    PasswordCost,
+    #[error("trusted_proxies holds something that is no address or range, or proxy_header is no header name")]
+    Proxies,
     #[error("TLS certificate and private key must be configured together")]
     TlsPair,
 }
@@ -181,6 +198,11 @@ impl ErpsConfig {
         let config: Self = toml::from_str(&text).map_err(|e| ConfigError::Parse(e.to_string()))?;
         config.validate()?;
         Ok(config)
+    }
+
+    pub fn proxies(&self) -> Result<crate::origin::TrustedProxies, ConfigError> {
+        crate::origin::TrustedProxies::new(&self.trusted_proxies, &self.proxy_header)
+            .ok_or(ConfigError::Proxies)
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -259,6 +281,10 @@ impl ErpsConfig {
         {
             return Err(ConfigError::AccountFiles);
         }
+        if !development && (self.password_memory_kib < 19_456 || self.password_passes < 2) {
+            return Err(ConfigError::PasswordCost);
+        }
+        self.proxies()?;
         if self.tls_certificate_path.is_some() != self.tls_private_key_path.is_some() {
             return Err(ConfigError::TlsPair);
         }
@@ -319,11 +345,22 @@ mod tests {
             ..public.clone()
         };
         assert_eq!(outbox.validate(), Err(ConfigError::DevelopmentOnly));
+        let public_again = public.clone();
         let no_files = ErpsConfig {
             player_auth: PlayerAuth::Account,
             ..public
         };
         assert_eq!(no_files.validate(), Err(ConfigError::AccountFiles));
+        let cheap = ErpsConfig {
+            password_memory_kib: 8,
+            ..public_again.clone()
+        };
+        assert_eq!(cheap.validate(), Err(ConfigError::PasswordCost));
+        let everybody = ErpsConfig {
+            trusted_proxies: vec!["0.0.0.0/0".into()],
+            ..public_again
+        };
+        assert_eq!(everybody.validate(), Err(ConfigError::Proxies));
         let own_machine = ErpsConfig {
             player_auth: PlayerAuth::Device,
             allow_development_plaintext: true,

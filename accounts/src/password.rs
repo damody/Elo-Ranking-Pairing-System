@@ -1,20 +1,22 @@
 //! Password rules and hashing.
-use crate::{email::Email, Error};
+use crate::{email::Email, keys::Key, Error};
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Algorithm, Argon2, Params, Version,
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 pub const SHORTEST: usize = 10;
 const LONGEST_BYTES: usize = 512;
-/// Memory per hash in KiB, and passes over it (the OWASP minimum for Argon2id). One hash takes
-/// about 20 ms, so four at a time still serve some 200 logins per second.
-const MEMORY_KIB: u32 = 19 * 1024;
-const PASSES: u32 = 2;
+/// The OWASP minimum for Argon2id; a public server refuses less.
+pub const LEAST_MEMORY_KIB: u32 = 19 * 1024;
 const AT_ONCE: usize = 4;
 const WAITING: usize = 64;
 
@@ -115,6 +117,22 @@ pub fn check(password: &str, email: &Email) -> Result<(), Error> {
 /// Leave to do one slow job.
 pub struct Place(OwnedSemaphorePermit);
 
+/// How expensive one hash is. Stored with each hash, so it can be changed at any time: an
+/// account gets the new cost at its next login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cost {
+    pub memory_kib: u32,
+    pub passes: u32,
+}
+impl Default for Cost {
+    fn default() -> Self {
+        Self {
+            memory_kib: 64 * 1024,
+            passes: 3,
+        }
+    }
+}
+
 pub struct Hasher {
     inner: Arc<Inner>,
     running: Arc<Semaphore>,
@@ -122,15 +140,16 @@ pub struct Hasher {
     admitted: Arc<Semaphore>,
 }
 struct Inner {
-    key: Zeroizing<[u8; 32]>,
+    /// The first one is for new hashes.
+    keys: Vec<Key>,
     params: Params,
     /// Checked when there is no account, so that both cases take equally long.
     nobody: String,
 }
 impl Inner {
-    fn argon(&self) -> Result<Argon2<'_>, Error> {
+    fn argon<'a>(&self, key: &'a Key) -> Result<Argon2<'a>, Error> {
         Argon2::new_with_secret(
-            &*self.key,
+            &*key.secret,
             Algorithm::Argon2id,
             Version::V0x13,
             self.params.clone(),
@@ -141,21 +160,29 @@ impl Inner {
         let mut salt = [0; 16];
         crate::keys::random(&mut salt).map_err(|_| Error::Storage)?;
         let salt = SaltString::encode_b64(&salt).map_err(|_| Error::Storage)?;
-        let hash = self.argon()?.hash_password(password.as_bytes(), &salt);
-        Ok(hash.map_err(|_| Error::Storage)?.to_string())
+        let key = &self.keys[0];
+        let hash = self.argon(key)?.hash_password(password.as_bytes(), &salt);
+        let hash = hash.map_err(|_| Error::Storage)?;
+        Ok(format!("{}{hash}", key.id))
     }
     fn verify(&self, password: &str, hash: &str) -> Result<bool, Error> {
+        let (id, hash) = hash.split_at(hash.find('$').ok_or(Error::Storage)?);
+        let Some(key) = self.keys.iter().find(|key| key.id == id) else {
+            // Its key was removed: only a reset by mail helps. Take the usual time.
+            let _ = self.hash(password);
+            return Ok(false);
+        };
         let hash = PasswordHash::new(hash).map_err(|_| Error::Storage)?;
-        let argon = self.argon()?;
+        let argon = self.argon(key)?;
         Ok(argon.verify_password(password.as_bytes(), &hash).is_ok())
     }
 }
 impl Hasher {
-    pub fn new(key: Zeroizing<[u8; 32]>) -> anyhow::Result<Self> {
-        let params = Params::new(MEMORY_KIB, PASSES, 1, None)
+    pub fn new(keys: Vec<Key>, cost: Cost) -> anyhow::Result<Self> {
+        let params = Params::new(cost.memory_kib, cost.passes, 1, None)
             .map_err(|error| anyhow::anyhow!("Argon2 parameters: {error}"))?;
         let mut inner = Inner {
-            key,
+            keys,
             params,
             nobody: String::new(),
         };
@@ -165,6 +192,16 @@ impl Hasher {
             running: Arc::new(Semaphore::new(AT_ONCE)),
             admitted: Arc::new(Semaphore::new(AT_ONCE + WAITING)),
         })
+    }
+    /// How long one hash takes on this machine: the best of three, as others may be busy.
+    pub fn measure(&self) -> Result<Duration, Error> {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            self.inner.hash("how long does this take?")?;
+            best = best.min(start.elapsed());
+        }
+        Ok(best)
     }
     /// More than a few waiting means an attack or an overload; refusing then is better than
     /// piling up memory. Ask before anything that cannot be taken back.
@@ -214,20 +251,33 @@ impl Hasher {
             .await?;
         Ok(right && known)
     }
-    /// Whether a stored hash was made with other settings than today's.
+    /// Whether a stored hash was made with another key or other settings than today's.
     pub fn outdated(&self, hash: &str) -> bool {
+        let Some(hash) = hash.strip_prefix(&self.inner.keys[0].id) else {
+            return true;
+        };
+        let cost = |params: &Params| (params.m_cost(), params.t_cost(), params.p_cost());
         PasswordHash::new(hash)
             .ok()
             .and_then(|hash| Params::try_from(&hash).ok())
-            .is_none_or(|params| {
-                (params.m_cost(), params.t_cost(), params.p_cost()) != (MEMORY_KIB, PASSES, 1)
-            })
+            .is_none_or(|params| cost(&params) != cost(&self.inner.params))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn hasher_with(key: u8) -> Hasher {
+        let key = Key {
+            id: format!("{key:08x}"),
+            secret: Zeroizing::new([key; 32]),
+        };
+        let cost = Cost {
+            memory_kib: LEAST_MEMORY_KIB,
+            passes: 2,
+        };
+        Hasher::new(vec![key], cost).unwrap()
+    }
     #[test]
     fn weak_passwords_are_refused_and_long_plain_ones_are_fine() {
         let email = Email::parse("someplayer@example.com").unwrap();
@@ -261,7 +311,7 @@ mod tests {
     }
     #[tokio::test]
     async fn hashes_need_the_key_and_differ_every_time() {
-        let hasher = Hasher::new(Zeroizing::new([7; 32])).unwrap();
+        let hasher = hasher_with(7);
         let (a, b) = (
             hasher
                 .hash(hasher.place().unwrap(), "correct horse")
@@ -273,7 +323,7 @@ mod tests {
                 .unwrap(),
         );
         assert_ne!(a, b);
-        assert!(a.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assert!(a.starts_with("00000007$argon2id$v=19$m=19456,t=2,p=1$"));
         assert!(!hasher.outdated(&a));
         assert!(hasher.outdated(&a.replace("t=2", "t=1")));
         assert!(hasher
@@ -293,7 +343,7 @@ mod tests {
             .verify(hasher.place().unwrap(), "correct horse", None)
             .await
             .unwrap());
-        let other = Hasher::new(Zeroizing::new([8; 32])).unwrap();
+        let other = hasher_with(8);
         assert!(!other
             .verify(other.place().unwrap(), "correct horse", Some(a))
             .await
@@ -301,7 +351,7 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn an_avalanche_of_logins_is_refused_not_queued() {
-        let hasher = Arc::new(Hasher::new(Zeroizing::new([7; 32])).unwrap());
+        let hasher = Arc::new(hasher_with(7));
         let jobs: Vec<_> = (0..300)
             .map(|_| {
                 let hasher = hasher.clone();

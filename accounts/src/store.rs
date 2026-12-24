@@ -18,8 +18,6 @@ const HISTORY_LINES: usize = 1_000;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Line {
-    /// Belongs to the key file the accounts were made with.
-    Key(String),
     Put(Account),
     Delete(Uuid),
 }
@@ -30,19 +28,17 @@ pub struct Store {
     file: Option<File>,
     lines: usize,
     damaged: bool,
-    key: String,
     accounts: HashMap<Uuid, Account>,
     by_email: HashMap<String, Uuid>,
 }
 impl Store {
-    pub fn open(path: &Path, key: &str, now: u64) -> anyhow::Result<Self> {
+    pub fn open(path: &Path, now: u64) -> anyhow::Result<Self> {
         let mut store = Self {
             _lock: only_user(path)?,
             path: path.to_path_buf(),
             file: None,
             lines: 0,
             damaged: false,
-            key: key.to_owned(),
             accounts: HashMap::new(),
             by_email: HashMap::new(),
         };
@@ -52,7 +48,6 @@ impl Store {
                 .iter()
                 .rposition(|b| *b == b'\n')
                 .map_or(0, |at| at + 1);
-            let mut found = None;
             for (index, line) in bytes[..complete].split(|b| *b == b'\n').enumerate() {
                 if line.is_empty() {
                     continue;
@@ -61,15 +56,10 @@ impl Store {
                 let line = serde_json::from_slice(line)
                     .map_err(|_| anyhow::anyhow!("accounts file: line {} is damaged", index + 1))?;
                 match line {
-                    Line::Key(key) => found = Some(key),
                     Line::Put(account) => store.apply(account),
                     Line::Delete(player) => store.remove(player),
                 }
             }
-            anyhow::ensure!(
-                found.as_deref() == Some(key) || (found.is_none() && store.accounts.is_empty()),
-                "the accounts file belongs to another key file"
-            );
         }
         for account in store.accounts.values_mut() {
             account.logins.retain(|login| login.alive(now));
@@ -77,8 +67,10 @@ impl Store {
         store.rewrite()?;
         Ok(store)
     }
-    pub fn by_email(&self, email: &str) -> Option<&Account> {
-        self.accounts.get(self.by_email.get(email)?)
+    /// Finds an account by the fingerprints of its address under all keys.
+    pub fn by_email(&self, emails: &[String]) -> Option<&Account> {
+        let mut found = emails.iter().filter_map(|email| self.by_email.get(email));
+        self.accounts.get(found.next()?)
     }
     pub fn accounts(&self) -> impl Iterator<Item = &Account> {
         self.accounts.values()
@@ -151,10 +143,8 @@ impl Store {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut out = io::BufWriter::new(options.open(&temporary)?);
-        let key = Line::Key(self.key.clone());
-        let accounts = self.accounts.values().cloned().map(Line::Put);
-        for line in std::iter::once(key).chain(accounts) {
-            serde_json::to_writer(&mut out, &line)?;
+        for account in self.accounts.values() {
+            serde_json::to_writer(&mut out, &Line::Put(account.clone()))?;
             out.write_all(b"\n")?;
         }
         out.into_inner()
@@ -164,7 +154,7 @@ impl Store {
         let replaced = fs::rename(&temporary, &self.path);
         self.file = Some(OpenOptions::new().append(true).open(&self.path)?);
         replaced?;
-        self.lines = self.accounts.len() + 1;
+        self.lines = self.accounts.len();
         self.damaged = false;
         Ok(())
     }

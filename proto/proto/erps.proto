@@ -18,14 +18,17 @@ message RenamePartyRequest { MutationMeta meta = 1; string party_id = 2; uint64 
 message MemberRequest { MutationMeta meta = 1; string party_id = 2; uint64 revision = 3; string player_id = 4; }
 message EnqueueRequest { MutationMeta meta = 1; string party_id = 2; uint64 revision = 3; QueueMode mode = 4; repeated string allowed_regions = 5; bool no_bots = 6; }
 // Keeps player_id off this player's team (blocked), or allows them again. Parties stay together.
-message BlockRequest { MutationMeta meta = 1; string player_id = 2; bool blocked = 3; }
+// label is what the player will recognise the other one by later, such as the hero of that match;
+// only they see it.
+message BlockRequest { MutationMeta meta = 1; string player_id = 2; bool blocked = 3; string label = 4; }
+message BlockedPlayer { string player_id = 1; string label = 2; }
 message ProposalResponseRequest { MutationMeta meta = 1; string proposal_id = 2; }
 message StateRequest { string session_token = 1; ApiVersion api = 2; }
 message WatchEventsRequest { string session_token = 1; ApiVersion api = 2; }
 message OperationResult { bool accepted = 1; string code = 2; string message = 3; string entity_id = 4; uint64 revision = 5; }
 message PlayerView { string player_id = 1; int32 rating = 2; uint32 credit = 3; int32 rating_one_v_one = 4; int32 rating_five_v_five = 5; int32 rating_free_for_all = 6; }
 message PartyView { string party_id = 1; string name = 2; string leader_id = 3; repeated PlayerView members = 4; uint64 revision = 5; string state = 6; }
-message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; repeated string blocked_player_ids = 13; }
+message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; reserved 13; repeated BlockedPlayer blocked_players = 14; }
 message MatchEvent { string match_id = 1; QueueMode mode = 2; repeated Team teams = 3; string endpoint = 4; string connection_token = 5; }
 // Teams list people in player_ids and computer players in bots.
 message Team { uint32 team_index = 1; repeated string player_ids = 2; repeated Bot bots = 3; }

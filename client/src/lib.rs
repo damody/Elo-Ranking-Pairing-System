@@ -32,6 +32,11 @@ pub enum Error {
     Protocol(&'static str),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockedPlayer {
+    pub player_id: String,
+    pub label: String,
+}
 #[derive(Clone)]
 pub struct ConnectOptions {
     pub endpoint: String,
@@ -366,32 +371,51 @@ impl Client {
                 .into_inner(),
         )
     }
-    /// Keeps a player off this player's team, or allows them again. Parties stay together.
-    pub async fn set_blocked(
+    /// Keeps a player off this player's team. Parties stay together. The label (up to 60
+    /// characters, shown to this player only) is what they will recognise the other one by,
+    /// for example the hero and the date of that match. Blocking again replaces it.
+    pub async fn block_player(
         &mut self,
         player_id: impl Into<String>,
-        blocked: bool,
+        label: impl Into<String>,
     ) -> Result<Operation, Error> {
-        let meta = self.meta()?;
-        operation(
-            self.rpc
-                .set_blocked(pb::BlockRequest {
-                    meta: Some(meta),
-                    player_id: player_id.into(),
-                    blocked,
-                })
-                .await?
-                .into_inner(),
-        )
+        self.set_blocked(player_id.into(), true, label.into()).await
+    }
+    pub async fn unblock_player(
+        &mut self,
+        player_id: impl Into<String>,
+    ) -> Result<Operation, Error> {
+        self.set_blocked(player_id.into(), false, String::new())
+            .await
+    }
+    async fn set_blocked(
+        &mut self,
+        player_id: String,
+        blocked: bool,
+        label: String,
+    ) -> Result<Operation, Error> {
+        let request = pb::BlockRequest {
+            meta: Some(self.meta()?),
+            player_id,
+            blocked,
+            label,
+        };
+        operation(self.rpc.set_blocked(request).await?.into_inner())
     }
     /// The players this player keeps off their team.
-    pub async fn blocked_players(&mut self) -> Result<Vec<String>, Error> {
+    pub async fn blocked_players(&mut self) -> Result<Vec<BlockedPlayer>, Error> {
         let request = pb::StateRequest {
             session_token: self.token()?,
             api: Some(api()),
         };
         let state = self.rpc.get_state(request).await?.into_inner();
-        Ok(state.blocked_player_ids)
+        let blocked = state.blocked_players.into_iter();
+        Ok(blocked
+            .map(|entry| BlockedPlayer {
+                player_id: entry.player_id,
+                label: entry.label,
+            })
+            .collect())
     }
     pub async fn rename_party(
         &mut self,

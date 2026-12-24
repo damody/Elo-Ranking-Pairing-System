@@ -6,6 +6,15 @@ const EMAIL: &str = "player@example.com";
 const GOOD: &str = "correct horse battery";
 const NEW: &str = "another fine sentence";
 
+/// Most tests are not about the cost of a hash.
+const CHEAP: Settings = Settings {
+    mails_per_day: 100,
+    cost: Cost {
+        memory_kib: 64,
+        passes: 1,
+    },
+};
+
 #[derive(Default)]
 struct Letters(Mutex<Vec<(String, Mail)>>);
 impl Mailer for Letters {
@@ -44,7 +53,7 @@ impl World {
             &folder.path().join("accounts.jsonl"),
             &folder.path().join("accounts.key"),
             Some(letters.clone()),
-            100,
+            CHEAP,
             Box::new(move || now.load(Ordering::Relaxed)),
         )
     }
@@ -556,11 +565,7 @@ async fn a_deleted_account_leaves_nothing_behind() {
     world.accounts.delete(player).await.unwrap();
     let file = world.file();
     assert!(!file.contains(&player.to_string()));
-    assert_eq!(
-        file.lines().count(),
-        2,
-        "the key check and the other account"
-    );
+    assert_eq!(file.lines().count(), 1, "only the other account");
     world.restart();
     assert!(world.accounts.player(&login.token).is_err());
     assert_eq!(world.accounts.player(&other.token), Ok(other.player));
@@ -588,7 +593,9 @@ async fn the_file_survives_crashes_but_not_a_wrong_key() {
     assert!(message.contains("line 1") && !message.contains("nonsense"));
     std::fs::write(&path, &good).unwrap();
     let saved = std::fs::read(&key).unwrap();
-    std::fs::write(&key, "0".repeat(64)).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    Keys::open(&other.path().join("k"), true).unwrap();
+    std::fs::copy(other.path().join("k"), &key).unwrap();
     assert!(open().is_err(), "another key");
     std::fs::remove_file(&key).unwrap();
     assert!(open().is_err(), "a lost key must not be replaced silently");
@@ -606,7 +613,7 @@ async fn without_mail_people_can_still_log_in() {
         &world.folder.path().join("accounts.jsonl"),
         &world.folder.path().join("accounts.key"),
         None,
-        100,
+        CHEAP,
         Box::new(move || clock.load(Ordering::Relaxed)),
     )
     .unwrap();
@@ -637,4 +644,256 @@ fn requests_print_without_their_content() {
         password: GOOD.into(),
     };
     assert_eq!(format!("{request:?}"), "LoginRequest { .. }");
+}
+
+#[tokio::test]
+async fn a_restart_does_not_give_new_attempts() {
+    let mut world = World::new();
+    world.join(EMAIL).await;
+    for _ in 0..5 {
+        let guess = world
+            .accounts
+            .login(EMAIL, "wrong password", from(66))
+            .await;
+        assert_eq!(error(guess), Error::WrongLogin);
+    }
+    world
+        .ask("new@example.com", Purpose::Register)
+        .await
+        .unwrap();
+    let old = world.code();
+    world.restart();
+    let guess = world.accounts.login(EMAIL, GOOD, from(66)).await;
+    assert!(matches!(error(guess), Error::TooMany { .. }));
+    let mail = world
+        .accounts
+        .request_code("new@example.com", Purpose::Register, from(1))
+        .await;
+    assert!(matches!(error(mail), Error::TooMany { .. }));
+    // Waiting codes are gone, which nobody can use to guess longer.
+    let late = world
+        .accounts
+        .register("new@example.com", &old, GOOD, from(1))
+        .await;
+    assert_eq!(error(late), Error::WrongCode);
+    let file = world.folder.path().join("accounts.limits");
+    let file = std::fs::read_to_string(file).unwrap();
+    assert!(!file.contains("192.0.2.") && !file.contains("example.com"));
+}
+#[tokio::test]
+async fn new_keys_take_over_at_the_next_login() {
+    let mut world = World::new();
+    let first = world.join(EMAIL).await;
+    let other = world.join("other@example.com").await;
+    let key = world.folder.path().join("accounts.key");
+    let before = std::fs::read_to_string(&key).unwrap();
+    Keys::renew(&key, keys::Kind::Email).unwrap();
+    Keys::renew(&key, keys::Kind::Password).unwrap();
+    assert!(std::fs::read_to_string(&key).unwrap().ends_with(&before));
+    world.restart();
+    // Everything goes on, also for those who do not type anything.
+    assert_eq!(world.accounts.player(&first.token), Ok(first.player));
+    world.ask(EMAIL, Purpose::Register).await.unwrap();
+    assert!(matches!(
+        world.letters.0.lock().unwrap().last(),
+        Some((_, Mail::AlreadyRegistered))
+    ));
+    let again = world
+        .accounts
+        .login(EMAIL, GOOD, from(1))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(again.player, first.player);
+    {
+        let vault = lock(&world.accounts.vault);
+        let old = |player| {
+            let account = vault.store.by_player(player).unwrap();
+            world
+                .accounts
+                .keys
+                .outdated(&account.email, &account.password)
+        };
+        assert!(!old(first.player));
+        assert!(old(other.player));
+    }
+    // Without the old password key only a reset helps; the address is still known.
+    world.close();
+    let all = std::fs::read_to_string(&key).unwrap();
+    let new: String = all
+        .lines()
+        .enumerate()
+        .filter(|(index, line)| *index < 2 || line.starts_with("email"))
+        .map(|(_, line)| format!("{line}\n"))
+        .collect();
+    std::fs::write(&key, new).unwrap();
+    world.restart();
+    let lost = world
+        .accounts
+        .login("other@example.com", GOOD, from(1))
+        .await;
+    assert_eq!(error(lost), Error::WrongLogin);
+    world
+        .ask("other@example.com", Purpose::ResetPassword)
+        .await
+        .unwrap();
+    let code = world.code();
+    let reset = world
+        .accounts
+        .reset_password("other@example.com", &code, NEW, from(1))
+        .await;
+    assert_eq!(reset.ok().unwrap().player, other.player);
+    // Now nobody needs the old keys. An address key still in use cannot be dropped.
+    let third = world.join("third@example.com").await;
+    world.close();
+    std::fs::write(
+        &key,
+        all.lines()
+            .take(2)
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    world.restart();
+    assert_eq!(world.accounts.player(&third.token), Ok(third.player));
+    world.close();
+    std::fs::write(&key, before).unwrap();
+    let refused = World::open(&world.folder, &world.clock, &world.letters);
+    assert!(refused.err().unwrap().to_string().contains("key"));
+}
+#[tokio::test]
+async fn a_new_cost_applies_from_the_next_login() {
+    let mut world = World::new();
+    world.join(EMAIL).await;
+    world.close();
+    let clock = world.clock.clone();
+    world.accounts = Accounts::with_clock(
+        &world.folder.path().join("accounts.jsonl"),
+        &world.folder.path().join("accounts.key"),
+        None,
+        Settings {
+            cost: Cost {
+                memory_kib: 128,
+                passes: 2,
+            },
+            ..CHEAP
+        },
+        Box::new(move || clock.load(Ordering::Relaxed)),
+    )
+    .unwrap();
+    assert!(world.file().contains("m=64,t=1"));
+    world
+        .accounts
+        .login(EMAIL, GOOD, from(1))
+        .await
+        .ok()
+        .unwrap();
+    assert!(world.file().contains("m=128,t=2"));
+    world
+        .accounts
+        .login(EMAIL, GOOD, from(1))
+        .await
+        .ok()
+        .unwrap();
+}
+/// Compares pairs of logins right after each other, so that other work on the machine hits
+/// both alike.
+#[tokio::test]
+async fn the_time_taken_does_not_tell_who_has_an_account() {
+    let folder = tempfile::tempdir().unwrap();
+    let letters = Arc::new(Letters::default());
+    let settings = Settings {
+        cost: Cost {
+            memory_kib: password::LEAST_MEMORY_KIB,
+            passes: 2,
+        },
+        ..CHEAP
+    };
+    let accounts = Accounts::with_clock(
+        &folder.path().join("a"),
+        &folder.path().join("k"),
+        Some(letters.clone()),
+        settings,
+        Box::new(|| START),
+    )
+    .unwrap();
+    accounts
+        .request_code(EMAIL, Purpose::Register, from(1))
+        .await
+        .unwrap();
+    let Some((_, Mail::RegisterCode(code))) = letters.0.lock().unwrap().pop() else {
+        panic!("no code");
+    };
+    accounts
+        .register(EMAIL, &code, GOOD, from(1))
+        .await
+        .ok()
+        .unwrap();
+    let (mut known, mut differences) = (Vec::new(), Vec::new());
+    for round in 0..40u8 {
+        let mut seconds = [0.0; 2];
+        // Taking turns: the second one may find a warmer cache.
+        for step in 0..2 {
+            let which = usize::from((round + step) % 2);
+            let email = [EMAIL, "nobody@example.com"][which];
+            let start = std::time::Instant::now();
+            let result = accounts
+                .login(email, "wrong password", from(100 + round))
+                .await;
+            seconds[which] = start.elapsed().as_secs_f64();
+            assert_eq!(error(result), Error::WrongLogin);
+        }
+        known.push(seconds[0]);
+        differences.push(seconds[0] - seconds[1]);
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    let (known, difference) = (median(&mut known), median(&mut differences));
+    println!(
+        "{:.2} ms, differing by {:.3} ms",
+        known * 1e3,
+        difference * 1e3
+    );
+    assert!(difference.abs() < 0.1 * known, "{difference} of {known}");
+}
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #[test]
+    fn a_damaged_file_is_refused_or_read_but_never_guessed_at(
+        at in 0usize..1000, byte: u8, cut in 0usize..200
+    ) {
+        let world = World::new();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let login = runtime.block_on(world.join(EMAIL));
+        let path = world.folder.path().join("accounts.jsonl");
+        let mut world = world;
+        world.close();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = at % bytes.len();
+        bytes[at] = byte;
+        bytes.truncate(bytes.len() - cut % bytes.len());
+        std::fs::write(&path, &bytes).unwrap();
+        if let Ok(accounts) = World::open(&world.folder, &world.clock, &world.letters) {
+            // Whatever is left, a token opens its own account or none.
+            let found = accounts.player(&login.token);
+            let own = lock(&accounts.vault).store.accounts().next().map(|account| account.player);
+            proptest::prop_assert!(found.is_err() || found.ok() == own);
+        }
+    }
+    #[test]
+    fn any_text_is_answered(email in "\\PC{0,40}(@\\PC{0,20})?", text in proptest::arbitrary::any::<String>()) {
+        let world = World::new();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let accounts = &world.accounts;
+            let _ = accounts.request_code(&email, Purpose::Register, None).await;
+            assert!(accounts.register(&email, &text, &text, None).await.is_err());
+            assert!(accounts.login(&email, &text, None).await.is_err());
+            assert!(accounts.change_password(&text, &text, &text, None).await.is_err());
+            assert!(accounts.confirm_deletion(&text, &text, None).await.is_err());
+            assert_eq!(accounts.logout(&text, true).await, Ok(None));
+        });
+    }
 }

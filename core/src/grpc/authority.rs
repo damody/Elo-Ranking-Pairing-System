@@ -95,7 +95,7 @@ pub(super) struct AuthorityState {
     /// Running matches whose server is gone, and when they end without a result.
     pub(super) lost_matches: BTreeMap<MatchId, u64>,
     /// Players somebody does not want on their own team.
-    pub(super) blocked: BTreeMap<PlayerId, Vec<PlayerId>>,
+    pub(super) blocked: BTreeMap<PlayerId, Vec<crate::profile::Blocked>>,
     pub(super) credit: BTreeMap<PlayerId, u8>,
     pub(super) recent_credit_violations: BTreeMap<PlayerId, u32>,
     pub(super) credit_suspended_until: BTreeMap<PlayerId, u64>,
@@ -544,8 +544,8 @@ impl AuthorityState {
         // Nobody can meet them again; free the places they take in block lists.
         let mut changed = Vec::new();
         for (owner, list) in &mut self.blocked {
-            if list.contains(&player) {
-                list.retain(|other| *other != player);
+            if list.iter().any(|other| other.player == player) {
+                list.retain(|other| other.player != player);
                 changed.push(*owner);
             }
         }
@@ -639,29 +639,36 @@ impl AuthorityState {
         }
     }
     /// Adds or removes a player nobody else learns about; matching keeps the two on
-    /// different teams unless they queue in the same party.
+    /// different teams unless they queue in the same party. No label takes them off the list.
     pub(super) fn set_blocked(
         &mut self,
         player: PlayerId,
         other: PlayerId,
-        block: bool,
+        label: Option<&str>,
     ) -> Result<(), Status> {
         if player == other {
             return Err(Status::invalid_argument("nobody can block themselves"));
         }
         let list = self.blocked.entry(player).or_default();
-        let known = list.contains(&other);
-        if block && !known && list.len() >= self.config.maximum_blocked_players {
+        let known = list.iter().position(|entry| entry.player == other);
+        if label.is_some() && known.is_none() && list.len() >= self.config.maximum_blocked_players {
             return Err(Status::failed_precondition("the block list is full"));
         }
-        list.retain(|id| *id != other);
-        if block {
-            list.push(other);
+        let before = list.clone();
+        match (
+            label.map(|label| crate::profile::Blocked::new(other, label)),
+            known,
+        ) {
+            (Some(entry), Some(at)) => list[at] = entry,
+            (Some(entry), None) => list.push(entry),
+            (None, Some(at)) => drop(list.remove(at)),
+            (None, None) => {}
         }
+        let changed = *list != before;
         if list.is_empty() {
             self.blocked.remove(&player);
         }
-        if block != known {
+        if changed {
             self.save_profile(player);
             self.match_again = true;
         }
@@ -842,12 +849,15 @@ impl AuthorityState {
             proposal_deadline_ms: proposal.map_or(0, |proposal| proposal.deadline as i64),
             current_match: self.current_match(player),
             queued_since_ms: ticket.map_or(0, |ticket| ticket.queued_since_ms as i64),
-            blocked_player_ids: self
+            blocked_players: self
                 .blocked
                 .get(&player)
                 .into_iter()
                 .flatten()
-                .map(ToString::to_string)
+                .map(|entry| pb::BlockedPlayer {
+                    player_id: entry.player.to_string(),
+                    label: entry.label.clone(),
+                })
                 .collect(),
         }
     }
@@ -986,7 +996,7 @@ impl AuthorityState {
                         .iter()
                         .filter_map(|player| self.blocked.get(player))
                         .flatten()
-                        .copied()
+                        .map(|entry| entry.player)
                         .collect(),
                 })
             })

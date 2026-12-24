@@ -17,13 +17,14 @@ use email::Email;
 use keys::Keys;
 use limits::{Limits, Rule};
 use mail::{Mail, Mailer, Purpose};
-use password::Hasher;
+use password::{Cost, Hasher};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
+    time::Duration,
 };
 use store::Store;
 use thiserror::Error;
@@ -168,18 +169,37 @@ impl Vault {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    /// Per purpose, over all players; protects the mail bill and the sender's reputation.
+    pub mails_per_day: u32,
+    pub cost: Cost,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mails_per_day: 500,
+            cost: Cost::default(),
+        }
+    }
+}
+/// What one password check should take: long enough to make guessing expensive, short enough
+/// for the player.
+pub const CHECK_TIME: std::ops::RangeInclusive<Duration> =
+    Duration::from_millis(100)..=Duration::from_millis(300);
+
 pub struct Accounts {
     vault: Arc<Mutex<Vault>>,
     index: Arc<RwLock<Index>>,
     limits: Mutex<Limits>,
-    /// By address fingerprint and purpose. Lost in a restart; players ask for a new one.
+    /// By address fingerprint and purpose. Lost in a restart; players ask for a new one, which
+    /// the stored limits count as usual.
     codes: Mutex<HashMap<(String, Purpose), Code>>,
     keys: Keys,
     hasher: Hasher,
     mailer: Option<Arc<dyn Mailer>>,
-    /// Mails per day and purpose over all players; protects the mail bill and the sender's
-    /// reputation.
     mails_per_day: u32,
+    check_time: Duration,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -199,7 +219,7 @@ impl Accounts {
         path: &Path,
         key_path: &Path,
         mailer: Option<Arc<dyn Mailer>>,
-        mails_per_day: u32,
+        settings: Settings,
     ) -> anyhow::Result<Self> {
         let clock = || {
             std::time::SystemTime::now()
@@ -207,17 +227,53 @@ impl Accounts {
                 .unwrap_or_default()
                 .as_millis() as u64
         };
-        Self::with_clock(path, key_path, mailer, mails_per_day, Box::new(clock))
+        Self::with_clock(path, key_path, mailer, settings, Box::new(clock))
     }
     pub fn with_clock(
         path: &Path,
         key_path: &Path,
         mailer: Option<Arc<dyn Mailer>>,
-        mails_per_day: u32,
+        settings: Settings,
         clock: Box<dyn Fn() -> u64 + Send + Sync>,
     ) -> anyhow::Result<Self> {
         let keys = Keys::open(key_path, !path.exists())?;
-        let store = Store::open(path, &keys.check(), clock())?;
+        let store = Store::open(path, clock())?;
+        anyhow::ensure!(
+            store.accounts().all(|a| keys.knows_email(&a.email)),
+            "the accounts file belongs to another key file, or an email key still in use is missing"
+        );
+        let old = |a: &&Account| keys.outdated(&a.email, &a.password);
+        let lost = |a: &&Account| !keys.knows_password(&a.password);
+        let (old, lost) = (
+            store.accounts().filter(old).count(),
+            store.accounts().filter(lost).count(),
+        );
+        if old > 0 {
+            tracing::warn!(
+                old,
+                "accounts still need an older key; keep it in the key file"
+            );
+        }
+        if lost > 0 {
+            tracing::warn!(
+                lost,
+                "accounts lost their password key and need a reset by mail"
+            );
+        }
+        // Next to the accounts and under the same lock.
+        let limits = Limits::open(&path.with_extension("limits"), keys.limits(), clock())?;
+        let hasher = Hasher::new(keys.password(), settings.cost)?;
+        let check_time = hasher.measure()?;
+        let ms = check_time.as_millis() as u64;
+        tracing::info!(ms, cost = ?settings.cost, "time of one password check");
+        if check_time < *CHECK_TIME.start() {
+            tracing::warn!(
+                ms,
+                "password checks are too cheap; raise password_memory_kib"
+            );
+        } else if check_time > *CHECK_TIME.end() {
+            tracing::warn!(ms, "password checks are slow on this machine");
+        }
         let logins = store
             .accounts()
             .flat_map(|account| account.logins.iter().map(|login| (account.player, login)))
@@ -228,19 +284,24 @@ impl Accounts {
             used: HashSet::new(),
         }));
         Ok(Self {
-            hasher: Hasher::new(keys.password())?,
+            hasher,
+            check_time,
             keys,
             vault: Arc::new(Mutex::new(Vault {
                 store,
                 index: index.clone(),
             })),
             index,
-            limits: Mutex::default(),
+            limits: Mutex::new(limits),
             codes: Mutex::default(),
             mailer,
-            mails_per_day,
+            mails_per_day: settings.mails_per_day,
             clock,
         })
+    }
+    /// How long one password check takes on this machine; should be within [`CHECK_TIME`].
+    pub fn check_time(&self) -> Duration {
+        self.check_time
     }
     fn now(&self) -> u64 {
         (self.clock)()
@@ -296,8 +357,8 @@ impl Accounts {
             (rules::MAIL_DAY, &[&mailbox, kind]),
         ])?;
         let known = {
-            let id = id.clone();
-            self.stored(move |vault| Ok(vault.store.by_email(&id).is_some()))
+            let ids = self.keys.emails(&email);
+            self.stored(move |vault| Ok(vault.store.by_email(&ids).is_some()))
                 .await?
         };
         if purpose == Purpose::ResetPassword && !known {
@@ -386,8 +447,9 @@ impl Accounts {
         self.redeem(&id, Purpose::Register, code, &source)?;
         let password = self.hasher.hash(place, password).await?;
         let now = self.now();
+        let ids = self.keys.emails(&email);
         self.stored(move |vault| {
-            if vault.store.by_email(&id).is_some() {
+            if vault.store.by_email(&ids).is_some() {
                 return Err(Error::WrongCode);
             }
             let mut account = Account {
@@ -420,11 +482,12 @@ impl Accounts {
         self.redeem(&id, Purpose::ResetPassword, code, &source)?;
         let password = self.hasher.hash(place, password).await?;
         let now = self.now();
-        let key = id.clone();
+        let (ids, current) = (self.keys.emails(&email), id.clone());
         let login = self
             .stored(move |vault| {
-                let account = vault.store.by_email(&key).cloned();
+                let account = vault.store.by_email(&ids).cloned();
                 let mut account = account.ok_or(Error::WrongCode)?;
+                account.email = current;
                 account.password = password;
                 account.logins.clear();
                 let login = add_login(&mut account, now)?;
@@ -457,7 +520,7 @@ impl Accounts {
         // Counted before the slow check, or many guesses at once would all get through.
         self.take(&tries)?;
         let result = match self.take(&[(rules::WORK_SOURCE, by_source)]) {
-            Ok(()) => self.log_in(&id, password).await,
+            Ok(()) => self.log_in(&email, password).await,
             Err(error) => Err(error),
         };
         if !matches!(result, Err(Error::WrongLogin)) {
@@ -468,11 +531,11 @@ impl Accounts {
         }
         result
     }
-    async fn log_in(&self, id: &str, password: &str) -> Result<Login, Error> {
+    async fn log_in(&self, email: &Email, password: &str) -> Result<Login, Error> {
         let place = self.hasher.place()?;
-        let key = id.to_owned();
+        let ids = self.keys.emails(email);
         let known = self
-            .stored(move |vault| Ok(vault.store.by_email(&key).map(|a| a.password.clone())))
+            .stored(move |vault| Ok(vault.store.by_email(&ids).map(|a| a.password.clone())))
             .await?;
         let right = self.hasher.verify(place, password, known.clone()).await?;
         let known = known.filter(|_| right).ok_or(Error::WrongLogin)?;
@@ -482,14 +545,15 @@ impl Accounts {
             None
         };
         let now = self.now();
-        let key = id.to_owned();
+        let (ids, current) = (self.keys.emails(email), self.keys.email(email));
         self.stored(move |vault| {
             // The password may have been changed or the account deleted meanwhile.
-            let account = vault.store.by_email(&key).cloned();
+            let account = vault.store.by_email(&ids).cloned();
             let mut account = account
                 .filter(|account| account.password == known)
                 .ok_or(Error::WrongLogin)?;
             account.password = renewed.unwrap_or(known);
+            account.email = current;
             let login = add_login(&mut account, now)?;
             vault.put(account, true)?;
             Ok(login)
@@ -579,7 +643,7 @@ impl Accounts {
         password::check_alone(new)?;
         let before = self.confirm(token, old, source).await?;
         // Only the fingerprint is known here, which is enough for the address itself.
-        if Email::parse(new).is_some_and(|email| self.keys.email(&email) == before.email) {
+        if Email::parse(new).is_some_and(|email| self.keys.emails(&email).contains(&before.email)) {
             return Err(password::LIKE_THE_ADDRESS);
         }
         let password = self.hasher.hash(self.hasher.place()?, new).await?;

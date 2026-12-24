@@ -11,6 +11,48 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 
+/// Longest label of a blocked player, in characters.
+const LABEL: usize = 60;
+
+/// A player somebody does not want on their team.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredBlock")]
+pub struct Blocked {
+    pub player: PlayerId,
+    /// What the one who blocks recognises them by: IDs say nothing and there are no names.
+    pub label: String,
+}
+impl Blocked {
+    pub fn new(player: PlayerId, label: &str) -> Self {
+        // One line of plain text, also without the marks that turn the writing direction.
+        let turns = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        let plain = label.chars().filter(|c| !c.is_control() && !turns(*c));
+        let label: String = plain.take(LABEL).collect();
+        Self {
+            player,
+            label: label.trim().to_owned(),
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredBlock {
+    /// Written before there were labels.
+    Id(PlayerId),
+    Labelled {
+        player: PlayerId,
+        label: String,
+    },
+}
+impl From<StoredBlock> for Blocked {
+    fn from(stored: StoredBlock) -> Self {
+        match stored {
+            StoredBlock::Id(player) => Self::new(player, ""),
+            StoredBlock::Labelled { player, label } => Self { player, label },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayerProfile {
@@ -22,7 +64,7 @@ pub struct PlayerProfile {
     pub credit_suspended_until_ms: u64,
     /// Players this one does not want on their team.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub blocked: Vec<PlayerId>,
+    pub blocked: Vec<Blocked>,
 }
 impl Default for PlayerProfile {
     fn default() -> Self {
@@ -164,5 +206,22 @@ mod tests {
             p.save(id, Some(initial), PlayerProfile::default()).await,
             Err(ProfileError::Conflict)
         );
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+    #[test]
+    fn labels_are_one_short_plain_line_and_old_files_still_open() {
+        let player = PlayerId::new();
+        let long = format!(" \u{202e}Hero\n{}", "長".repeat(100));
+        let blocked = Blocked::new(player, &long);
+        assert!(blocked.label.starts_with("Hero長") && blocked.label.chars().count() <= LABEL);
+        let text = serde_json::to_string(&blocked).unwrap();
+        assert_eq!(serde_json::from_str::<Blocked>(&text).unwrap(), blocked);
+        let old = format!("{{\"blocked\":[\"{player}\"]}}");
+        let old: PlayerProfile = serde_json::from_str(&old).unwrap();
+        assert_eq!(old.blocked, [Blocked::new(player, "")]);
     }
 }

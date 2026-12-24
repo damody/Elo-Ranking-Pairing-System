@@ -12,9 +12,18 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
+            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n       erps-server --new-key email|password CONFIG_PATH\n\n--new-key puts a new key into the accounts key file; it is used from the next start on.\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
         );
         return Ok(());
+    }
+    #[cfg(feature = "log")]
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(std::io::stderr)
+        .init();
+    #[cfg(feature = "accounts")]
+    if args.first().map(String::as_str) == Some("--new-key") {
+        return new_key(&args[1..]);
     }
     if args.len() > 1 {
         anyhow::bail!("expected at most one CONFIG_PATH; use --help for usage");
@@ -70,6 +79,25 @@ async fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "accounts")]
+fn new_key(args: &[String]) -> anyhow::Result<()> {
+    use erps_accounts::keys::{Keys, Kind};
+    let [kind, config] = args else {
+        anyhow::bail!("expected: --new-key email|password CONFIG_PATH");
+    };
+    let kind = match kind.as_str() {
+        "email" => Kind::Email,
+        "password" => Kind::Password,
+        _ => anyhow::bail!("the kind of key is email or password"),
+    };
+    let config = erps::ErpsConfig::load(config)?;
+    let Some(path) = config.accounts_key_path else {
+        anyhow::bail!("accounts_key_path is not set");
+    };
+    Keys::renew(path.as_ref(), kind)?;
+    println!("New {} key added. Back up the key file, then restart the server. Keep the older keys until the server no longer reports accounts that need them.", kind.name());
+    Ok(())
+}
+#[cfg(feature = "accounts")]
 async fn serve_accounts(
     address: std::net::SocketAddr,
     config: erps::ErpsConfig,
@@ -100,7 +128,13 @@ async fn serve_accounts(
         &path(&config.accounts_path),
         &path(&config.accounts_key_path),
         mailer,
-        config.mails_per_day,
+        erps_accounts::Settings {
+            mails_per_day: config.mails_per_day,
+            cost: erps_accounts::password::Cost {
+                memory_kib: config.password_memory_kib,
+                passes: config.password_passes,
+            },
+        },
     )?;
     erps::grpc::serve_with_accounts(address, config, Arc::new(accounts), servers, shutdown).await
 }

@@ -640,7 +640,7 @@ impl MatchmakingService for MatchmakingGrpc {
                 }
                 let other = PlayerId::from_str(&req.player_id)
                     .map_err(|_| Status::invalid_argument("invalid player_id"))?;
-                s.set_blocked(player, other, req.blocked)?;
+                s.set_blocked(player, other, req.blocked.then_some(req.label.as_str()))?;
                 Ok(s.remember(player, rid, ok(other, 0)))
             })
             .await?;
@@ -1250,8 +1250,15 @@ fn admin_metrics(metrics: &crate::metrics::Metrics) -> pb::MetricSummary {
 }
 
 /// The admin service has no secrets of its own, so only the machine itself may ask.
-fn admin_origin(remote: Option<std::net::SocketAddr>) -> Result<(), Status> {
-    if remote.is_some_and(|remote| !remote.ip().to_canonical().is_loopback()) {
+fn admin_origin(
+    remote: Option<std::net::SocketAddr>,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<(), Status> {
+    // A proxy on this machine makes the whole world look local.
+    let forwarded = ["x-forwarded-for", "x-real-ip", "forwarded", "via"]
+        .iter()
+        .any(|name| metadata.contains_key(*name));
+    if forwarded || remote.is_some_and(|remote| !remote.ip().to_canonical().is_loopback()) {
         return Err(Status::permission_denied(
             "admin requests are only answered on the ERPS machine itself",
         ));
@@ -1265,11 +1272,16 @@ impl AdminService for AdminGrpc {
         &self,
         request: Request<pb::AdminSnapshotRequest>,
     ) -> Result<Response<pb::AdminSnapshot>, Status> {
-        admin_origin(request.remote_addr())?;
+        let remote = request.remote_addr();
+        admin_origin(remote, request.metadata())?;
         check_api(request.into_inner().api.as_ref())?;
         let value = self
             .core
-            .call(|s| {
+            .call(move |s| {
+                let proxies = s.config.proxies().unwrap_or_default();
+                if remote.is_some_and(|remote| proxies.contains(remote.ip())) {
+                    return Err(Status::permission_denied("not through a proxy"));
+                }
                 let mut grouped: BTreeMap<(QueueMode, String), (u64, u64)> = BTreeMap::new();
                 for (party_id, t) in &s.tickets {
                     let players = s
@@ -1422,6 +1434,8 @@ async fn serve_all(
             "plaintext ERPS is only allowed on loopback with allow_development_plaintext=true"
         );
     }
+    #[cfg(feature = "accounts")]
+    let proxies = config.proxies()?;
     let drain_mode = config.drain_mode;
     let grace = std::time::Duration::from_secs(config.graceful_shutdown_seconds);
     let profiles: Arc<dyn PlayerProfileProvider> = match &config.state_path {
@@ -1449,7 +1463,11 @@ async fn serve_all(
             }
         });
         pb::account_service_server::AccountServiceServer::new(
-            erps_accounts::grpc::AccountGrpc::new(accounts, Arc::new(core.clone())),
+            erps_accounts::grpc::AccountGrpc::new(
+                accounts,
+                Arc::new(core.clone()),
+                Arc::new(move |peer, metadata| proxies.client(peer, metadata)),
+            ),
         )
         // Nothing here is long; do not even read what is.
         .max_decoding_message_size(16 * 1024)
@@ -1509,10 +1527,15 @@ mod tests {
     #[test]
     fn only_the_machine_itself_may_ask_the_admin_service() {
         for local in ["127.0.0.1:5", "[::1]:5", "[::ffff:127.0.0.1]:5"] {
-            assert!(admin_origin(Some(local.parse().unwrap())).is_ok());
+            let local = Some(local.parse().unwrap());
+            let mut metadata = tonic::metadata::MetadataMap::new();
+            assert!(admin_origin(local, &metadata).is_ok());
+            metadata.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+            assert!(admin_origin(local, &metadata).is_err());
         }
         for remote in ["192.168.1.9:5", "[2001:db8::1]:5"] {
-            let error = admin_origin(Some(remote.parse().unwrap())).unwrap_err();
+            let error =
+                admin_origin(Some(remote.parse().unwrap()), &Default::default()).unwrap_err();
             assert_eq!(error.code(), tonic::Code::PermissionDenied);
         }
     }

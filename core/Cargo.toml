@@ -50,6 +50,7 @@ toml.workspace = true
 tonic.workspace = true
 tonic-health.workspace = true
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "std"], optional = true }
 unicode-normalization.workspace = true
 uuid.workspace = true
 
@@ -62,8 +63,11 @@ proptest.workspace = true
 rcgen = "0.13"
 serde_json.workspace = true
 tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [features]
 default = []
-accounts = ["dep:erps-accounts"]
+accounts = ["dep:erps-accounts", "log"]
+# Warnings and errors on the standard error output.
+log = ["dep:tracing-subscriber"]
 otel = ["dep:opentelemetry"]

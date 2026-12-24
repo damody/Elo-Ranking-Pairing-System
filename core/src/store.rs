@@ -188,7 +188,7 @@ impl Data {
             for profile in self.profiles.values_mut() {
                 profile
                     .blocked
-                    .retain(|other| !changes.deleted.contains(other));
+                    .retain(|other| !changes.deleted.contains(&other.player));
             }
         }
         self.matches

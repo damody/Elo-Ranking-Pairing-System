@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     clock::Clock,
     matching::bot_fill::{Bot, BotFillPolicy},
-    profile::Changes,
+    profile::{Blocked, Changes},
     rating::RatingBasis,
 };
 use proptest::prelude::*;
@@ -473,7 +473,7 @@ fn a_late_ready_after_giving_up_is_answered_with_a_cancellation() {
     game.accept_all();
     let first = game.launches(server).remove(0);
     // The server never answers; every attempt times out and the parties are queued again.
-    game.wait(16_000);
+    game.wait(46_000);
     game.check();
     game.sent(server);
     game.control(
@@ -812,7 +812,7 @@ fn a_restart_does_not_reset_players_who_stay_away() {
         let mut profile = PlayerProfile::default();
         profile.ratings.insert(QueueMode::FiveVsFive, 1500);
         profile.completed_matches.insert(QueueMode::FiveVsFive, 30);
-        profile.blocked = vec![player(77)];
+        profile.blocked = vec![Blocked::new(player(77), "")];
         (*id, profile)
     };
     let players = (0..10).map(|n| stored(&player(n))).collect();
@@ -825,7 +825,7 @@ fn a_restart_does_not_reset_players_who_stay_away() {
     let winner = &saved[&PlayerId::from_str(&launch.teams[0].player_ids[0]).unwrap()];
     assert_eq!(winner.ratings[&QueueMode::FiveVsFive], 1510);
     assert_eq!(winner.completed_matches[&QueueMode::FiveVsFive], 31);
-    assert_eq!(winner.blocked, [player(77)]);
+    assert_eq!(winner.blocked, [Blocked::new(player(77), "")]);
     next.state.saved();
     // Nobody ever comes back: they are forgotten, not kept forever.
     next.wait(901_000);
@@ -884,21 +884,34 @@ fn block_lists_are_short_private_and_kept() {
     let (mut game, server) = Game::with_server(bots(), 5);
     game.solos(4, QueueMode::FiveVsFive);
     let state = &mut game.state;
-    assert!(state.set_blocked(player(0), player(0), true).is_err());
+    assert!(state.set_blocked(player(0), player(0), Some("")).is_err());
     for other in [1, 2, 2, 3] {
-        state.set_blocked(player(0), player(other), true).unwrap();
+        state
+            .set_blocked(player(0), player(other), Some("seen"))
+            .unwrap();
     }
-    assert!(state.set_blocked(player(0), player(4), true).is_err());
-    state.set_blocked(player(0), player(3), false).unwrap();
-    state.set_blocked(player(0), player(3), false).unwrap();
+    assert!(state.set_blocked(player(0), player(4), Some("")).is_err());
+    state.set_blocked(player(0), player(3), None).unwrap();
+    state.set_blocked(player(0), player(3), None).unwrap();
     assert_eq!(
-        state.client_state(player(0)).blocked_player_ids,
-        [player(1).to_string(), player(2).to_string()]
+        state
+            .client_state(player(0))
+            .blocked_players
+            .iter()
+            .map(|entry| (entry.player_id.clone(), entry.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (player(1).to_string(), "seen"),
+            (player(2).to_string(), "seen")
+        ]
     );
-    assert!(state.client_state(player(1)).blocked_player_ids.is_empty());
+    assert!(state.client_state(player(1)).blocked_players.is_empty());
     assert_eq!(
         state.unsaved().profiles[&player(0)].blocked,
-        [player(1), player(2)]
+        [
+            Blocked::new(player(1), "seen"),
+            Blocked::new(player(2), "seen")
+        ]
     );
     game.wait(61_000);
     game.accept_all();
@@ -1347,4 +1360,29 @@ fn a_thousand_matches_leave_nothing_behind() {
     let most = |part: &[usize]| part.iter().copied().max().unwrap();
     let (early, late) = (most(&sizes[..200]), most(&sizes[800..]));
     assert!(late <= early + 20, "grew from {early} to {late} entries");
+}
+
+#[test]
+fn deleting_an_account_leaves_queue_and_party_but_waits_for_a_match() {
+    let (mut game, server) = Game::with_server(ErpsConfig::default(), 5);
+    let party = game.party(50, 3);
+    game.queue(party, QueueMode::FiveVsFive);
+    // Queued: the others stay together and can queue again without them.
+    assert!(game.state.forget(player(50)));
+    assert!(!game.state.tickets.contains_key(&party));
+    let left = &game.state.parties[&party];
+    assert_eq!(left.members.len(), 2);
+    assert_eq!(left.state, PartyState::Idle);
+    assert!(!game.state.player_party.contains_key(&player(50)));
+    assert!(!game.state.player_sessions.contains_key(&player(50)));
+
+    // Found a match or playing: the others depend on them.
+    game.solos(2, QueueMode::OneVsOne);
+    game.tick();
+    assert!(game.state.player_proposal.contains_key(&player(0)));
+    assert!(!game.state.forget(player(0)));
+    let _ = game.start(server);
+    assert!(game.state.player_match.contains_key(&player(0)));
+    assert!(!game.state.forget(player(0)));
+    assert!(game.state.player_sessions.contains_key(&player(0)));
 }
