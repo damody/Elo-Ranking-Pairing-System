@@ -12,3 +12,6 @@ erps-client = { path = "../client" }
 tokio.workspace = true
 parking_lot.workspace = true
 tokio-stream.workspace = true
+
+[dev-dependencies]
+erps = { path = "../core" }

@@ -196,7 +196,8 @@ int main(int argc, char **argv) {
   erps_event_release(state1);
   erps_event_release(state2);
   assert(erps_client_enqueue(a, aid, ar, ERPS_MODE_1V1, "tw") == ERPS_OK);
-  assert(erps_client_enqueue(b, bid, br, ERPS_MODE_1V1, "tw") == ERPS_OK);
+  assert(erps_client_enqueue_with(b, bid, br, ERPS_MODE_1V1, "tw", 0) ==
+         ERPS_OK);
   ErpsEvent *qa = wait_kind(a, ERPS_EVENT_PROPOSAL),
             *qb = wait_kind(b, ERPS_EVENT_PROPOSAL);
   assert(qa && qb);
@@ -225,6 +226,15 @@ int main(int argc, char **argv) {
   assert(erps_event_team_player_count(ma, 1) == 1);
   assert(strlen(erps_event_team_player_id(ma, 0, 0)) > 0);
   assert(erps_event_team_player_id(ma, 2, 0) == 0);
+  assert(erps_event_team_bot_count(ma, 0) == 0);
+  assert(erps_event_team_bot_count(ma, 9) == 0);
+  assert(erps_event_team_bot_level(ma, 0, 0) == 0);
+  /* A second failing command must not invalidate the text of the first call. */
+  assert(erps_client_accept(a, "nonsense") == ERPS_RUNTIME_ERROR);
+  const char *error = erps_client_last_error(a);
+  assert(strlen(error) > 0);
+  assert(erps_client_reject(a, "nonsense") == ERPS_RUNTIME_ERROR);
+  assert(strlen(error) > 0);
   erps_event_release(ma);
   erps_event_release(mb);
   assert(erps_client_shutdown(a) == ERPS_OK);

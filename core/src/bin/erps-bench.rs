@@ -303,6 +303,190 @@ async fn loopback(queued: usize, clients: usize, requests: usize) {
     );
 }
 
+/// Time of single matching rounds over difficult queues.
+fn rounds(players: usize) {
+    use erps::{
+        id::{PartyId, PlayerId, TicketId},
+        matching::{effective_rating_for_mode, engine, MatchPolicy, PartyTicket},
+    };
+    let mut state = 7u64;
+    let mut random = move |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) % below
+    };
+    let mut queue = |sizes: &[usize], wait: u64, spread: u64| -> Vec<PartyTicket> {
+        let mut next = 0;
+        let mut tickets = Vec::new();
+        while next < players as u128 {
+            let size = sizes[random(sizes.len() as u64) as usize];
+            // The sum of three uniform values is close enough to a bell curve.
+            let rating = 1000 - spread as i32 * 3 / 2
+                + (random(spread + 1) + random(spread + 1) + random(spread + 1)) as i32;
+            let ratings = vec![rating; size];
+            let wait_seconds = if wait == 0 { 0 } else { random(wait) };
+            tickets.push(PartyTicket {
+                id: TicketId::from_uuid(uuid::Uuid::from_u128(next + 1)),
+                party: PartyId::from_uuid(uuid::Uuid::from_u128(next + 1)),
+                members: (0..size as u128)
+                    .map(|i| PlayerId::from_uuid(uuid::Uuid::from_u128(next + i + 1)))
+                    .collect(),
+                effective_rating: effective_rating_for_mode(
+                    QueueMode::FiveVsFive,
+                    &ratings,
+                    0,
+                    0,
+                    600,
+                )
+                .unwrap_or(rating),
+                ratings,
+                enqueued_at: 1_000_000 - wait_seconds,
+                revision: 0,
+                region: "tw".into(),
+                mode: QueueMode::FiveVsFive,
+                search_delta: erps::matching::bucket::search_delta(
+                    100,
+                    50,
+                    5,
+                    600,
+                    0,
+                    wait_seconds,
+                ),
+                wait_seconds,
+            });
+            next += size as u128;
+        }
+        tickets
+    };
+    let cases = [
+        ("solo players, just queued", queue(&[1], 0, 400)),
+        (
+            "mixed parties, up to 5 min",
+            queue(&[1, 1, 1, 2, 3, 4, 5], 300, 400),
+        ),
+        ("only trios (no match possible)", queue(&[3], 300, 400)),
+        ("fives and fours, long wait", queue(&[4, 5], 300, 1200)),
+        (
+            "everybody far apart",
+            queue(&[1, 2, 3], 300, players as u64 * 40),
+        ),
+    ];
+    for (name, tickets) in cases {
+        let mut samples = Vec::new();
+        let mut matches = 0;
+        for _ in 0..20 {
+            let time = Instant::now();
+            matches = engine::round(
+                &tickets,
+                QueueMode::FiveVsFive,
+                MatchPolicy::default(),
+                usize::MAX,
+            )
+            .len();
+            samples.push(time.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "{name}: players={players} matches={matches} {}",
+            percentiles(samples)
+        );
+    }
+}
+
+/// Keeps players queueing, playing and reconnecting over real connections and prints the
+/// memory of the whole process, clients included.
+async fn soak(players: usize, seconds: u64) {
+    use erps_client::{
+        host::{Host, HostEvent, HostOptions, Outcome},
+        Client, ConnectOptions, QueueMode as Mode,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let path = std::env::temp_dir().join(format!("erps-soak-{}.jsonl", std::process::id()));
+    let config = ErpsConfig {
+        allow_development_plaintext: true,
+        state_path: Some(path.display().to_string()),
+        ..Default::default()
+    };
+    tokio::spawn(erps::grpc::serve(addr, config, std::future::pending()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let options =
+        move |name: String| ConnectOptions::plaintext_loopback(format!("http://{addr}"), name);
+    let (host, mut launches) = Host::connect(HostOptions::five_v_five(
+        options("host".into()),
+        uuid::Uuid::from_u128(1).to_string(),
+        "tw",
+        "game",
+        100,
+    ))
+    .await
+    .unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let finished = done.clone();
+    tokio::spawn(async move {
+        while let Some(event) = launches.recv().await {
+            let HostEvent::Launch(launch) = event else {
+                continue;
+            };
+            let (host, finished) = (host.clone(), finished.clone());
+            tokio::spawn(async move {
+                let people = launch.teams.iter().flat_map(|team| &team.players);
+                let tokens: Vec<_> = people.map(|p| (p.id.clone(), "t".to_owned())).collect();
+                if host.publish(&launch.match_id, "game", tokens).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = host.report(&launch.match_id, Outcome::Won(0), []).await;
+                    finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    for number in 0..players {
+        tokio::spawn(async move {
+            let mut round = 0u64;
+            loop {
+                // A new connection now and then, as after a crash of the game.
+                let mut client = Client::connect(options(format!("soak-{number}")))
+                    .await
+                    .unwrap();
+                let _events = client.events().await.unwrap();
+                let _ = client.create_party("Soak").await;
+                for _ in 0..500 {
+                    round += 1;
+                    let Ok(state) = client.get_state().await else {
+                        break;
+                    };
+                    if let Some(proposal) = state.proposal_id {
+                        let _ = client.accept_match(proposal).await;
+                    } else if let (None, Some(party)) = (state.match_id, state.party) {
+                        if party.state != "Queued" {
+                            let regions = ["tw".to_owned()];
+                            let _ = client
+                                .enqueue(party.id, party.revision, Mode::FiveVsFive, regions)
+                                .await;
+                        } else if round % 11 == 0 {
+                            let _ = client.cancel_queue(party.id, party.revision).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        });
+    }
+    let started = Instant::now();
+    while started.elapsed().as_secs() < seconds {
+        tokio::time::sleep(Duration::from_secs((seconds / 10).max(1))).await;
+        println!(
+            "soak {:>4}s matches={} memory={:.1}MB journal={:.0}KB",
+            started.elapsed().as_secs(),
+            done.load(std::sync::atomic::Ordering::Relaxed),
+            rss_mb(),
+            std::fs::metadata(&path).map_or(0.0, |m| m.len() as f64 / 1e3),
+        );
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let limit = Duration::from_secs(60);
@@ -321,8 +505,10 @@ fn main() -> anyhow::Result<()> {
             Some("burst5") => burst(number(1)?, QueueMode::FiveVsFive, limit).await,
             Some("burst1") => burst(number(1)?, QueueMode::OneVsOne, limit).await,
             Some("loopback") => loopback(number(1)?, number(2)?, number(3)?).await,
+            Some("rounds") => rounds(number(1)?),
+            Some("soak") => soak(number(1)?, number(2)? as u64).await,
             _ => anyhow::bail!(
-                "Usage: erps-bench burst5 <players> | burst1 <players> | loopback <queued> <clients> <requests>"
+                "Usage: erps-bench burst5 <players> | burst1 <players> | loopback <queued> <clients> <requests> | rounds <players> | soak <players> <seconds>"
             ),
         }
         Ok(())

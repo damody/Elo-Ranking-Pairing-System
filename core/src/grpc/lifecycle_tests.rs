@@ -1129,3 +1129,100 @@ fn restored_matches_keep_their_bots() {
         }; 7]
     );
 }
+
+#[test]
+fn a_machine_that_works_again_is_forgiven() {
+    let (mut game, server) = Game::with_server(ErpsConfig::default(), 2);
+    game.solos(10, QueueMode::FiveVsFive);
+    game.tick();
+    game.accept_all();
+    let launch = game.launches(server).remove(0);
+    game.control(
+        server,
+        pb::server_control::Message::LaunchResult(pb::LaunchResult {
+            match_id: launch.match_id,
+            state: "rejected".into(),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(game.state.registry.servers[&server].failures, 1);
+    game.wait(11_000);
+    let launch = game.launches(server).remove(0);
+    game.publish(server, &launch);
+    assert_eq!(game.state.registry.servers[&server].failures, 0);
+}
+/// The same people playing again and again must not leave anything behind.
+#[test]
+fn a_thousand_matches_leave_nothing_behind() {
+    let (mut game, server) = Game::with_server(bots(), 5);
+    game.solos(20, QueueMode::FiveVsFive);
+    let mut sizes = Vec::new();
+    for round in 0..1_000 {
+        game.tick();
+        // Every tenth proposal is refused, every tenth launch fails, the others are played.
+        if round % 10 == 3 {
+            let refused = game.state.player_proposal.iter().next();
+            if let Some((player, proposal)) = refused.map(|(a, b)| (*a, *b)) {
+                game.state.respond(player, proposal, false).unwrap();
+            }
+        }
+        game.accept_all();
+        for (number, launch) in game.launches(server).into_iter().enumerate() {
+            if round % 10 == 7 && number == 0 {
+                game.control(
+                    server,
+                    pb::server_control::Message::LaunchResult(pb::LaunchResult {
+                        match_id: launch.match_id,
+                        state: "rejected".into(),
+                        ..Default::default()
+                    }),
+                );
+                game.wait(11_000);
+                continue;
+            }
+            let match_id = game.publish(server, &launch);
+            game.report(server, match_id, pb::MatchOutcome::Draw, 0, &[])
+                .unwrap();
+        }
+        game.wait(1_000);
+        for number in 0..20 {
+            game.received(number);
+            // Whoever is idle queues again; the credit rules are not the subject here.
+            game.state.credit.insert(player(number), 100);
+            game.state.credit_suspended_until.remove(&player(number));
+            let party = game.state.player_party[&player(number)];
+            let state = game.state.parties[&party].state;
+            if matches!(state, PartyState::Idle | PartyState::NotReady) {
+                game.queue(party, QueueMode::FiveVsFive);
+            }
+        }
+        // What the service writes to the state file every step.
+        game.state.saved();
+        game.check();
+        let s = &game.state;
+        sizes.push(
+            s.proposals.len()
+                + s.player_proposal.len()
+                + s.launches.len()
+                + s.launch_of.len()
+                + s.launch_attempts.len()
+                + s.launch_deadlines.len()
+                + s.placement_waiting.len()
+                + s.proposal_tickets.len()
+                + s.match_access.len()
+                + s.lost_matches.len()
+                + s.player_match.len()
+                + s.tickets.len()
+                + s.ticket_entities.len()
+                + s.claims.len()
+                + s.sessions.len()
+                + s.disconnect_deadlines.len()
+                + s.registry.servers[&server].instances.len(),
+        );
+    }
+    let played = game.state.completed_match_results.len();
+    assert!(played > 500, "only {played} matches were played");
+    let most = |part: &[usize]| part.iter().copied().max().unwrap();
+    let (early, late) = (most(&sizes[..200]), most(&sizes[800..]));
+    assert!(late <= early + 20, "grew from {early} to {late} entries");
+}

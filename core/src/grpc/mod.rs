@@ -1191,12 +1191,23 @@ fn admin_metrics(metrics: &crate::metrics::Metrics) -> pb::MetricSummary {
     }
 }
 
+/// The admin service has no secrets of its own, so only the machine itself may ask.
+fn admin_origin(remote: Option<std::net::SocketAddr>) -> Result<(), Status> {
+    if remote.is_some_and(|remote| !remote.ip().to_canonical().is_loopback()) {
+        return Err(Status::permission_denied(
+            "admin requests are only answered on the ERPS machine itself",
+        ));
+    }
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl AdminService for AdminGrpc {
     async fn snapshot(
         &self,
         request: Request<pb::AdminSnapshotRequest>,
     ) -> Result<Response<pb::AdminSnapshot>, Status> {
+        admin_origin(request.remote_addr())?;
         check_api(request.into_inner().api.as_ref())?;
         let value = self
             .core
@@ -1376,6 +1387,16 @@ mod paced_rating_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_machine_itself_may_ask_the_admin_service() {
+        for local in ["127.0.0.1:5", "[::1]:5", "[::ffff:127.0.0.1]:5"] {
+            assert!(admin_origin(Some(local.parse().unwrap())).is_ok());
+        }
+        for remote in ["192.168.1.9:5", "[2001:db8::1]:5"] {
+            let error = admin_origin(Some(remote.parse().unwrap())).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        }
+    }
     #[tokio::test]
     async fn bounded_actor_runs_commands() {
         let core = CoreHandle::spawn(ErpsConfig::default());

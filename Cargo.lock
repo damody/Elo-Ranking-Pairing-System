@@ -324,6 +324,7 @@ dependencies = [
 name = "erps-client-ffi"
 version = "0.1.0"
 dependencies = [
+ "erps",
  "erps-client",
  "parking_lot",
  "tokio",

@@ -5,7 +5,10 @@ use erps_client::{
     host::{Host, HostEvent, HostOptions, Launch, Outcome},
     Client, ConnectOptions, Error, Event, QueueMode,
 };
-use erps_proto::v1::{self as pb, matchmaking_service_client::MatchmakingServiceClient};
+use erps_proto::v1::{
+    self as pb, admin_service_client::AdminServiceClient,
+    matchmaking_service_client::MatchmakingServiceClient,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -682,4 +685,185 @@ fn token_maps_are_read_from_text() {
     assert_eq!(map.validate("secret").unwrap().as_uuid(), id);
     assert!(map.validate("other").is_err());
     assert!(StaticTokenValidator::from_json("C:/tokens.json").is_err());
+}
+
+async fn until<T>(
+    events: &mut erps_client::EventStream,
+    mut wanted: impl FnMut(Event) -> Option<T>,
+) -> T {
+    timeout(LONG, async {
+        loop {
+            if let Ok(event) = events.next().await.unwrap() {
+                if let Some(found) = wanted(event) {
+                    return found;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the event never came")
+}
+
+/// Every party command over a real connection, seen by the other members too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn party_commands_reach_every_member() {
+    let server = Server::start(ErpsConfig::default()).await;
+    let mut leader = Client::connect(server.options("leader")).await.unwrap();
+    let mut friend = Client::connect(server.options("friend")).await.unwrap();
+    let mut third = Client::connect(server.options("third")).await.unwrap();
+    let mut seen = friend.events().await.unwrap();
+    let party = leader.create_party("Before").await.unwrap();
+    let id = party.entity_id;
+    let invite = leader
+        .create_invite(&id, party.revision, 60, 2)
+        .await
+        .unwrap();
+    friend.join_party(&invite).await.unwrap();
+    let joined = third.join_party(&invite).await.unwrap();
+    let Err(Error::Rpc(status)) = friend.rename_party(&id, joined.revision, "Mine").await else {
+        panic!("only the leader may rename");
+    };
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    let renamed = leader
+        .rename_party(&id, joined.revision, "After")
+        .await
+        .unwrap();
+    let party = until(&mut seen, |event| match event {
+        Event::Party(party) if party.name == "After" => Some(party),
+        _ => None,
+    })
+    .await;
+    assert_eq!(party.members.len(), 3);
+    assert_eq!(party.revision, renamed.revision);
+    assert_eq!(party.player_details.len(), 3);
+    assert_eq!(party.leader_id, leader.player_id().unwrap());
+
+    let kicked = third.player_id().unwrap().to_owned();
+    let after = leader
+        .kick_member(&id, renamed.revision, &kicked)
+        .await
+        .unwrap();
+    assert!(third.get_state().await.unwrap().party.is_none());
+    // The leader leaves: somebody else has to lead the party.
+    leader.leave_party(&id, after.revision).await.unwrap();
+    let party = until(&mut seen, |event| match event {
+        Event::Party(party) if party.members.len() == 1 => Some(party),
+        _ => None,
+    })
+    .await;
+    assert_eq!(party.leader_id, friend.player_id().unwrap());
+    assert!(leader.get_state().await.unwrap().party.is_none());
+    leader.shutdown().await;
+    assert!(matches!(leader.get_state().await, Err(Error::NotConnected)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusing_a_match_tells_both_sides_and_costs_only_one() {
+    let server = Server::start(ErpsConfig::default()).await;
+    let (_host, _launches) = server.host(1).await;
+    let (mut no, mut no_events) = queued(&server, "no", QueueMode::OneVsOne).await;
+    let (_yes, mut yes_events) = queued(&server, "yes", QueueMode::OneVsOne).await;
+    let proposal = |event| match event {
+        Event::Proposal {
+            proposal_id,
+            deadline_ms,
+        } => Some((proposal_id, deadline_ms)),
+        _ => None,
+    };
+    let (id, deadline) = until(&mut no_events, proposal).await;
+    assert_eq!(
+        until(&mut yes_events, proposal).await,
+        (id.clone(), deadline)
+    );
+    let state = no.get_state().await.unwrap();
+    assert_eq!(state.proposal_id.as_ref(), Some(&id));
+    assert_eq!(state.proposal_deadline_ms, Some(deadline));
+    no.reject_match(&id).await.unwrap();
+    let cancelled = |event| match event {
+        Event::ProposalCancelled {
+            proposal_id,
+            credit,
+            eligible,
+            ..
+        } => Some((proposal_id, credit, eligible)),
+        _ => None,
+    };
+    let (first, credit, _) = until(&mut no_events, cancelled).await;
+    assert_eq!(first, id);
+    assert!(credit < 100);
+    let (second, credit, eligible) = until(&mut yes_events, cancelled).await;
+    assert_eq!((second, credit, eligible), (id, 100, true));
+}
+
+/// The machine disappears during a match and comes back too late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_machine_frees_the_players_and_the_admin_sees_it() {
+    let server = Server::start(ErpsConfig {
+        lost_match_seconds: 1,
+        ..Default::default()
+    })
+    .await;
+    let mut admin = AdminServiceClient::connect(format!("http://{}", server.addr))
+        .await
+        .unwrap();
+    let ask = || pb::AdminSnapshotRequest {
+        api: Some(pb::ApiVersion {
+            major: 1,
+            ..Default::default()
+        }),
+    };
+    let (host, mut launches) = server.host(3).await;
+    let mut joining = Vec::new();
+    for name in ["left", "right"] {
+        let (mut client, mut events) = queued(&server, name, QueueMode::OneVsOne).await;
+        joining.push(tokio::spawn(async move {
+            into_match(&mut client, &mut events).await;
+            (client, events)
+        }));
+    }
+    let launch = next_launch(&mut launches).await;
+    host.publish(&launch.match_id, "game", tokens(&launch))
+        .await
+        .unwrap();
+    let mut players = Vec::new();
+    for task in joining {
+        players.push(task.await.unwrap());
+    }
+    let (_waiting, _events) = queued(&server, "waiting", QueueMode::FiveVsFive).await;
+    let snapshot = admin.snapshot(ask()).await.unwrap().into_inner();
+    let servers = snapshot.servers.unwrap().servers;
+    assert_eq!((servers.len(), servers[0].capacity_used), (1, 1));
+    assert_eq!(servers[0].running_instances, 1);
+    assert_eq!(snapshot.matches, 1);
+    let queue = &snapshot.queues[0];
+    assert_eq!(
+        (queue.region.as_str(), queue.tickets, queue.players),
+        ("tw", 1, 1)
+    );
+    assert!(snapshot.metrics.unwrap().commands > 0);
+
+    drop((host, launches));
+    for (client, events) in &mut players {
+        let lost = until(events, |event| match event {
+            Event::ServerLost { match_id } => Some(match_id),
+            _ => None,
+        })
+        .await;
+        assert_eq!(lost, launch.match_id);
+        // The machine may still return for a moment; then the match ends without a result.
+        let state = timeout(LONG, async {
+            loop {
+                let state = client.get_state().await.unwrap();
+                if state.match_id.is_none() {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the players are never freed");
+        assert!(state.current_match.is_none());
+        assert_eq!(state.party.unwrap().state, "Idle");
+        assert_eq!(state.profile.unwrap().rating_one_v_one, 1000);
+    }
 }

@@ -64,7 +64,7 @@ pub(super) struct AuthorityState {
     pub(super) next_domain_id: u64,
     pub(super) logical_clock: u64,
     pub(super) world: World,
-    ticket_entities: BTreeMap<PartyId, (TicketId, u64, specs::Entity)>,
+    pub(super) ticket_entities: BTreeMap<PartyId, (TicketId, u64, specs::Entity)>,
     pub(super) metrics: Arc<crate::metrics::Metrics>,
     pub(super) sessions: BTreeMap<String, PlayerId>,
     pub(super) player_sessions: BTreeMap<PlayerId, VecDeque<String>>,
@@ -86,8 +86,8 @@ pub(super) struct AuthorityState {
     pub(super) player_proposal: BTreeMap<PlayerId, ProposalId>,
     pub(super) controls: BTreeMap<ServerId, mpsc::Sender<Result<pb::ErpsControl, Status>>>,
     pub(super) launches: BTreeMap<MatchId, (ServerId, ProposalId)>,
-    launch_of: BTreeMap<ProposalId, MatchId>,
-    launch_attempts: BTreeMap<ProposalId, u32>,
+    pub(super) launch_of: BTreeMap<ProposalId, MatchId>,
+    pub(super) launch_attempts: BTreeMap<ProposalId, u32>,
     pub(super) launch_deadlines: BTreeMap<MatchId, u64>,
     pub(super) placement_waiting: BTreeMap<ProposalId, u64>,
     pub(super) proposal_tickets: BTreeMap<ProposalId, Vec<(PartyId, TicketRecord)>>,
@@ -1463,12 +1463,12 @@ impl AuthorityState {
                 .launch_us
                 .observe(now.saturating_sub(started_at).saturating_mul(1000));
         }
-        if let Some(instance) = self
-            .registry
-            .servers
-            .get_mut(&server_id)
-            .and_then(|server| server.instances.get_mut(&match_id))
-        {
+        let server = self.registry.servers.get_mut(&server_id);
+        if let Some(instance) = server.and_then(|server| {
+            // It works again: old failures must not lengthen the rest after a new one.
+            server.failures = 0;
+            server.instances.get_mut(&match_id)
+        }) {
             // From here on the match must never move to another server.
             instance.state = InstanceState::Running;
             instance.endpoint = Some(endpoint.clone());
