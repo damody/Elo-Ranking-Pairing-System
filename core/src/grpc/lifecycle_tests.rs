@@ -1044,8 +1044,16 @@ fn step() -> impl Strategy<Value = Step> {
 fn seat(party: usize) -> (usize, usize) {
     (party / 2 * 3 + party % 2, 1 + party % 2)
 }
+/// `PROPTEST_CASES` asks for longer runs.
+fn cases(usual: u32) -> proptest::prelude::ProptestConfig {
+    let mut config = proptest::prelude::ProptestConfig::default();
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = usual;
+    }
+    config
+}
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    #![proptest_config(cases(200))]
     /// Any mix of queueing, answering, disconnecting, server trouble and results keeps the
     /// books straight, and once everything calms down nobody is left hanging.
     #[test]

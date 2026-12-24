@@ -36,6 +36,9 @@ pub struct Scenario {
     pub break_minutes: f64,
     /// Chance that one player misses or refuses a ready check.
     pub refusal: f64,
+    /// Chance that one player accepts but never enters the match. It is called off after a
+    /// minute; the others go back to the queue with their waiting time.
+    pub no_show: f64,
     /// True strength of every bot; `None` lets them play exactly as the matchmaker assumes.
     pub bot_skill: Option<f64>,
     /// How many others every player keeps off their team.
@@ -58,6 +61,7 @@ impl Default for Scenario {
             match_minutes: (20.0, 35.0),
             break_minutes: 3.0,
             refusal: 0.01,
+            no_show: 0.0,
             bot_skill: None,
             blocked_players: 0,
             blocked_from: 1.0,
@@ -70,9 +74,11 @@ impl Default for Scenario {
 pub struct Quality {
     pub matches: usize,
     pub bot_matches: usize,
+    /// Called off because somebody did not show up.
+    pub voided: usize,
     /// People per match with bots.
     pub people_in_bot_matches: f64,
-    /// Seconds from queueing to the match, per player.
+    /// Seconds from queueing to a match that is played, per player.
     pub wait_median: u64,
     pub wait_p95: u64,
     pub wait_longest: u64,
@@ -92,6 +98,9 @@ pub struct Quality {
     pub rounds: usize,
     pub slowest_round_us: u64,
 }
+
+/// Seconds a match waits for everybody.
+const LOADING: u64 = 60;
 
 struct Rng(u64);
 impl Rng {
@@ -120,9 +129,12 @@ struct Player {
     games: u32,
     blocked: Vec<PlayerId>,
 }
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Waiting {
     group: usize,
+    /// Later than `asked` by the time spent in matches that were called off.
     since: u64,
+    asked: u64,
     order: u64,
 }
 struct Playing {
@@ -133,6 +145,7 @@ struct Playing {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum What {
     Queue(usize),
+    Return(Waiting),
     End(usize),
 }
 
@@ -197,9 +210,11 @@ pub fn run(scenario: &Scenario) -> Quality {
                     queue.push(Waiting {
                         group,
                         since: now,
+                        asked: now,
                         order,
                     });
                 }
+                What::Return(waiting) => queue.push(waiting),
                 What::End(id) => {
                     let Some(game) = playing.remove(&id) else {
                         continue;
@@ -291,6 +306,29 @@ pub fn run(scenario: &Scenario) -> Quality {
             for place in &places {
                 gone[*place] = true;
             }
+            if scenario.no_show > 0.0 {
+                let absent: Vec<bool> = places
+                    .iter()
+                    .map(|place| {
+                        let size = groups[queue[*place].group].len() as i32;
+                        rng.unit() > (1.0 - scenario.no_show).powi(size)
+                    })
+                    .collect();
+                if absent.contains(&true) {
+                    result.voided += usize::from(now >= warmup);
+                    let lost = ready_check + LOADING;
+                    for (place, absent) in places.iter().zip(absent) {
+                        let mut waiting = queue[*place].clone();
+                        waiting.since += lost;
+                        agenda.push(Reverse(if absent {
+                            (now + lost + 600, What::Queue(waiting.group))
+                        } else {
+                            (now + lost, What::Return(waiting))
+                        }));
+                    }
+                    continue;
+                }
+            }
             started += 1;
             let minutes = rng.between(scenario.match_minutes.0, scenario.match_minutes.1);
             let over = now + ready_check + (minutes * 60.0) as u64;
@@ -298,7 +336,7 @@ pub fn run(scenario: &Scenario) -> Quality {
             if now >= warmup {
                 for place in &places {
                     let waiting = &queue[*place];
-                    waits.extend(vec![now - waiting.since; groups[waiting.group].len()]);
+                    waits.extend(vec![now - waiting.asked; groups[waiting.group].len()]);
                 }
                 let people = teams[0].len() + teams[1].len();
                 let skills = || teams.iter().flatten().map(|p| players[*p].skill);
@@ -327,9 +365,9 @@ pub fn run(scenario: &Scenario) -> Quality {
         });
     }
     for waiting in &queue {
-        if end - waiting.since > 600 {
+        if end - waiting.asked > 600 {
             result.stuck += groups[waiting.group].len();
-            waits.extend(vec![end - waiting.since; groups[waiting.group].len()]);
+            waits.extend(vec![end - waiting.asked; groups[waiting.group].len()]);
         }
     }
     waits.sort_unstable();
@@ -547,6 +585,22 @@ mod tests {
         let few = run(&small(6, true));
         assert!(few.wait_longest <= 61 && few.stuck == 0, "{few:?}");
         assert!(few.bot_matches == few.matches && few.matches > 0, "{few:?}");
+    }
+    #[test]
+    fn people_who_do_not_show_up_cost_the_others_some_time_only() {
+        let all_there = run(&small(200, true));
+        let some_missing = run(&Scenario {
+            no_show: 0.02,
+            ..small(200, true)
+        });
+        assert_eq!(all_there.voided, 0);
+        assert!(some_missing.voided > 10, "{some_missing:?}");
+        assert!(some_missing.stuck == 0, "{some_missing:?}");
+        assert!(some_missing.wait_p95 >= all_there.wait_p95);
+        assert!(
+            some_missing.wait_p95 < all_there.wait_p95 + 180,
+            "{some_missing:?}"
+        );
     }
     #[test]
     fn ratings_find_the_true_skill() {

@@ -222,8 +222,16 @@ fn blocked_players_only_meet_as_opponents() {
     assert_eq!(round(&eleven).len(), 1);
 }
 
+/// `PROPTEST_CASES` asks for longer runs.
+fn cases(usual: u32) -> proptest::prelude::ProptestConfig {
+    let mut config = proptest::prelude::ProptestConfig::default();
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = usual;
+    }
+    config
+}
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(1500))]
+    #![proptest_config(cases(1500))]
     /// Blocked players never share a team, and no possible match is missed because of them.
     #[test]
     fn blocks_are_respected_and_miss_nothing(

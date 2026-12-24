@@ -1,6 +1,10 @@
 //! Performance probe for the authority: matching rounds, command throughput,
 //! request latency and memory. Uses only public service APIs, so the same probe
 //! measures any version of the core.
+#[cfg(feature = "accounts")]
+#[path = "erps-bench/accounts.rs"]
+mod accounts;
+
 use erps::{
     components::QueueMode,
     grpc::{AdminGrpc, CoreHandle, GameServerGrpc, MatchmakingGrpc},
@@ -39,6 +43,9 @@ fn rss_mb() -> f64 {
     system.process(pid).map_or(0.0, |p| p.memory() as f64 / 1e6)
 }
 fn percentiles(mut samples: Vec<f64>) -> String {
+    if samples.is_empty() {
+        return "no samples".into();
+    }
     samples.sort_by(f64::total_cmp);
     let at = |q: f64| samples[((samples.len() - 1) as f64 * q) as usize];
     format!(
@@ -200,23 +207,118 @@ async fn burst(players: usize, mode: QueueMode, limit: Duration) {
     }
 }
 
+/// Where the probe finds its server. With `ERPS_BENCH_TLS=<folder>` connections are encrypted,
+/// using cert.pem, key.pem and ca.pem from there; the certificate must be for `localhost`.
+#[derive(Clone)]
+struct Target {
+    addr: std::net::SocketAddr,
+    ca: Option<Vec<u8>>,
+}
+impl Target {
+    async fn serve(mut config: ErpsConfig) -> Self {
+        use erps::grpc::DevelopmentTokenValidator;
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let folder = std::env::var("ERPS_BENCH_TLS").ok();
+        let file = |name: &str| folder.as_ref().map(|folder| format!("{folder}/{name}"));
+        config.allow_development_plaintext = folder.is_none();
+        config.tls_certificate_path = file("cert.pem");
+        config.tls_private_key_path = file("key.pem");
+        // Without plaintext the server only takes machines of a class it knows.
+        let class = erps::config::ServerClassPolicy {
+            capacity_limit: 100,
+            max_instances: 100,
+            mode_costs: [("5v5".to_owned(), 1)].into(),
+        };
+        config.server_classes.insert("bench".into(), class);
+        let anybody = Arc::new(DevelopmentTokenValidator);
+        let served = erps::grpc::serve_with_validators(
+            addr,
+            config,
+            anybody.clone(),
+            anybody,
+            std::future::pending(),
+        );
+        tokio::spawn(async move { served.await.expect("the server runs") });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let ca = file("ca.pem").map(|path| std::fs::read(path).expect("ca.pem"));
+        Self { addr, ca }
+    }
+    fn options(&self, token: String) -> erps_client::ConnectOptions {
+        use erps_client::ConnectOptions;
+        let port = self.addr.port();
+        match &self.ca {
+            Some(ca) => ConnectOptions::tls_with_ca(
+                format!("https://127.0.0.1:{port}"),
+                token,
+                "localhost",
+                ca.clone(),
+            ),
+            None => ConnectOptions::plaintext_loopback(format!("http://{}", self.addr), token),
+        }
+    }
+    async fn rpc(&self) -> MatchmakingServiceClient<tonic::transport::Channel> {
+        use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+        let scheme = if self.ca.is_some() { "https" } else { "http" };
+        let mut endpoint = Endpoint::from_shared(format!("{scheme}://{}", self.addr)).unwrap();
+        if let Some(ca) = &self.ca {
+            let tls = ClientTlsConfig::new()
+                .domain_name("localhost")
+                .ca_certificate(Certificate::from_pem(ca));
+            endpoint = endpoint.tls_config(tls).unwrap();
+        }
+        MatchmakingServiceClient::new(endpoint.connect().await.unwrap())
+    }
+    fn kind(&self) -> &'static str {
+        if self.ca.is_some() {
+            "encrypted"
+        } else {
+            "plaintext"
+        }
+    }
+}
+
+/// How many new connections per second the server takes, and how long one needs.
+async fn connects(clients: usize, each: usize) {
+    let target = Target::serve(ErpsConfig::default()).await;
+    let started = Instant::now();
+    let tasks: Vec<_> = (0..clients)
+        .map(|_| {
+            let target = target.clone();
+            tokio::spawn(async move {
+                let mut samples = Vec::new();
+                for _ in 0..each {
+                    let time = Instant::now();
+                    drop(target.rpc().await);
+                    samples.push(time.elapsed().as_secs_f64() * 1e3);
+                }
+                samples
+            })
+        })
+        .collect();
+    let mut samples = Vec::new();
+    for task in tasks {
+        samples.extend(task.await.unwrap());
+    }
+    println!(
+        "connects {} clients={clients} per_second={:.0} {}",
+        target.kind(),
+        samples.len() as f64 / started.elapsed().as_secs_f64(),
+        percentiles(samples)
+    );
+}
+
 /// Request latency over a real loopback gRPC connection while `queued` players wait.
 async fn loopback(queued: usize, clients: usize, requests: usize) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    let config = ErpsConfig {
-        allow_development_plaintext: true,
-        ..Default::default()
-    };
-    tokio::spawn(erps::grpc::serve(addr, config, std::future::pending()));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let target = Target::serve(ErpsConfig::default()).await;
+    let begun = Instant::now();
     let mut tasks = Vec::new();
     for client in 0..clients {
+        let target = target.clone();
         tasks.push(tokio::spawn(async move {
-            let mut rpc = MatchmakingServiceClient::connect(format!("http://{addr}"))
-                .await
-                .unwrap();
+            let mut rpc = target.rpc().await;
             for index in (client..queued).step_by(clients) {
                 let session = rpc
                     .open_session(pb::ConnectRequest {
@@ -297,8 +399,10 @@ async fn loopback(queued: usize, clients: usize, requests: usize) {
         samples.extend(task.await.unwrap());
     }
     println!(
-        "loopback queued={queued} clients={clients} requests={} {}",
+        "loopback {} queued={queued} clients={clients} requests={} seconds={:.1} {}",
+        target.kind(),
         samples.len(),
+        begun.elapsed().as_secs_f64(),
         percentiles(samples)
     );
 }
@@ -394,80 +498,140 @@ fn rounds(players: usize) {
     }
 }
 
-/// Keeps players queueing, playing and reconnecting over real connections and prints the
-/// memory of the whole process, clients included.
+/// Keeps players queueing, cancelling, playing, not showing up, blocking each other and
+/// reconnecting over real connections. Prints the memory of the whole process, clients
+/// included, and how long requests took, ten times or every five minutes.
 async fn soak(players: usize, seconds: u64) {
     use erps_client::{
         host::{Host, HostEvent, HostOptions, Outcome},
-        Client, ConnectOptions, QueueMode as Mode,
+        Client, QueueMode as Mode,
     };
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex,
+    };
+    #[derive(Default)]
+    struct Seen {
+        played: AtomicUsize,
+        called_off: AtomicUsize,
+        refused: AtomicUsize,
+        connects: AtomicUsize,
+        ids: Mutex<Vec<String>>,
+        /// One request in 16.
+        samples: Mutex<Vec<f64>>,
+    }
     let path = std::env::temp_dir().join(format!("erps-soak-{}.jsonl", std::process::id()));
-    let config = ErpsConfig {
-        allow_development_plaintext: true,
+    let target = Target::serve(ErpsConfig {
         state_path: Some(path.display().to_string()),
         ..Default::default()
-    };
-    tokio::spawn(erps::grpc::serve(addr, config, std::future::pending()));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let options =
-        move |name: String| ConnectOptions::plaintext_loopback(format!("http://{addr}"), name);
-    let (host, mut launches) = Host::connect(HostOptions::five_v_five(
-        options("host".into()),
+    })
+    .await;
+    let mut options = HostOptions::five_v_five(
+        target.options("host".into()),
         uuid::Uuid::from_u128(1).to_string(),
         "tw",
         "game",
         100,
-    ))
-    .await
-    .unwrap();
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let finished = done.clone();
+    );
+    options.server_class = "bench".into();
+    let (host, mut launches) = Host::connect(options).await.unwrap();
+    let seen = Arc::new(Seen::default());
+    let counted = seen.clone();
     tokio::spawn(async move {
+        let mut number = 0u64;
         while let Some(event) = launches.recv().await {
             let HostEvent::Launch(launch) = event else {
                 continue;
             };
-            let (host, finished) = (host.clone(), finished.clone());
+            number += 1;
+            let absent = number % 20 == 0;
+            let (host, seen) = (host.clone(), counted.clone());
             tokio::spawn(async move {
                 let people = launch.teams.iter().flat_map(|team| &team.players);
                 let tokens: Vec<_> = people.map(|p| (p.id.clone(), "t".to_owned())).collect();
-                if host.publish(&launch.match_id, "game", tokens).await.is_ok() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    let _ = host.report(&launch.match_id, Outcome::Won(0), []).await;
-                    finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let one = tokens[number as usize % tokens.len()].0.clone();
+                if host
+                    .publish(&launch.match_id, "game", tokens)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let (outcome, leavers, count) = match absent {
+                    true => (Outcome::NoContest, vec![one], &seen.called_off),
+                    false => (Outcome::Won(number as u32 % 2), vec![], &seen.played),
+                };
+                if host
+                    .report(&launch.match_id, outcome, leavers)
+                    .await
+                    .is_ok()
+                {
+                    count.fetch_add(1, Relaxed);
                 }
             });
         }
     });
     for number in 0..players {
+        let (target, seen) = (target.clone(), seen.clone());
         tokio::spawn(async move {
-            let mut round = 0u64;
+            let mut round = number as u64;
+            let mut blocked = false;
             loop {
                 // A new connection now and then, as after a crash of the game.
-                let mut client = Client::connect(options(format!("soak-{number}")))
-                    .await
-                    .unwrap();
+                let options = target.options(format!("soak-{number}"));
+                let Ok(mut client) = Client::connect(options).await else {
+                    seen.refused.fetch_add(1, Relaxed);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                };
+                seen.connects.fetch_add(1, Relaxed);
+                if let (false, Some(id)) = (blocked, client.player_id().map(str::to_owned)) {
+                    blocked = true;
+                    let others: Vec<String> = {
+                        let mut ids = seen.ids.lock().unwrap();
+                        ids.push(id);
+                        ids.iter()
+                            .rev()
+                            .skip(1)
+                            .step_by(7)
+                            .take(3)
+                            .cloned()
+                            .collect()
+                    };
+                    for other in others {
+                        client.block_player(other, "soak").await.unwrap();
+                    }
+                }
                 let _events = client.events().await.unwrap();
                 let _ = client.create_party("Soak").await;
                 for _ in 0..500 {
                     round += 1;
+                    let time = Instant::now();
                     let Ok(state) = client.get_state().await else {
                         break;
                     };
+                    let mut worked = Ok(());
                     if let Some(proposal) = state.proposal_id {
                         let _ = client.accept_match(proposal).await;
                     } else if let (None, Some(party)) = (state.match_id, state.party) {
                         if party.state != "Queued" {
                             let regions = ["tw".to_owned()];
-                            let _ = client
+                            let queue = client
                                 .enqueue(party.id, party.revision, Mode::FiveVsFive, regions)
                                 .await;
+                            worked = queue.map(drop);
                         } else if round % 11 == 0 {
                             let _ = client.cancel_queue(party.id, party.revision).await;
                         }
+                    }
+                    if worked.is_err() {
+                        // Suspended for not showing up, or somebody was faster.
+                        seen.refused.fetch_add(1, Relaxed);
+                    }
+                    if round % 16 == 0 {
+                        let sample = time.elapsed().as_secs_f64() * 1e3;
+                        seen.samples.lock().unwrap().push(sample);
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -476,13 +640,19 @@ async fn soak(players: usize, seconds: u64) {
     }
     let started = Instant::now();
     while started.elapsed().as_secs() < seconds {
-        tokio::time::sleep(Duration::from_secs((seconds / 10).max(1))).await;
+        tokio::time::sleep(Duration::from_secs((seconds / 10).clamp(1, 300))).await;
+        let samples = std::mem::take(&mut *seen.samples.lock().unwrap());
         println!(
-            "soak {:>4}s matches={} memory={:.1}MB journal={:.0}KB",
+            "soak {} {:>5}s matches={} called_off={} connects={} refused={} memory={:.1}MB journal={:.0}KB steps: {}",
+            target.kind(),
             started.elapsed().as_secs(),
-            done.load(std::sync::atomic::Ordering::Relaxed),
+            seen.played.load(Relaxed),
+            seen.called_off.load(Relaxed),
+            seen.connects.load(Relaxed),
+            seen.refused.load(Relaxed),
             rss_mb(),
             std::fs::metadata(&path).map_or(0.0, |m| m.len() as f64 / 1e3),
+            percentiles(samples),
         );
     }
     let _ = std::fs::remove_file(path);
@@ -491,8 +661,10 @@ async fn soak(players: usize, seconds: u64) {
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let limit = Duration::from_secs(60);
+    let threads = std::env::var("ERPS_BENCH_THREADS");
+    let threads = threads.map_or(Ok(8), |text| text.parse())?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
+        .worker_threads(threads)
         .enable_all()
         .build()?;
     let number = |index: usize| -> anyhow::Result<usize> {
@@ -506,10 +678,13 @@ fn main() -> anyhow::Result<()> {
             Some("burst5") => burst(number(1)?, QueueMode::FiveVsFive, limit).await,
             Some("burst1") => burst(number(1)?, QueueMode::OneVsOne, limit).await,
             Some("loopback") => loopback(number(1)?, number(2)?, number(3)?).await,
+            Some("connects") => connects(number(1)?, number(2)?).await,
+            #[cfg(feature = "accounts")]
+            Some("accounts") => accounts::run(number(1)? as u64).await?,
             Some("rounds") => rounds(number(1)?),
             Some("soak") => soak(number(1)?, number(2)? as u64).await,
             _ => anyhow::bail!(
-                "Usage: erps-bench burst5 <players> | burst1 <players> | loopback <queued> <clients> <requests> | rounds <players> | soak <players> <seconds>"
+                "Usage: erps-bench burst5 <players> | burst1 <players> | loopback <queued> <clients> <requests> | connects <clients> <each> | rounds <players> | accounts <seconds> (with --features accounts) | soak <players> <seconds>"
             ),
         }
         Ok(())

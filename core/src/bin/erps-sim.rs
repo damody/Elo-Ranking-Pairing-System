@@ -85,9 +85,9 @@ fn main() -> anyhow::Result<()> {
         match arg.as_str() {
             "--seed" => seed = number()?,
             "--workers" => workers = number()?.clamp(1, 24) as usize,
-            "players" | "bots" | "strength" | "blocks" | "ratings" | "premades" => reports.push(arg),
+            "players" | "bots" | "strength" | "blocks" | "absent" | "ratings" | "premades" => reports.push(arg),
             _ => anyhow::bail!(
-                "Usage: erps-sim [players] [bots] [strength] [blocks] [ratings] [premades] [--seed N] [--workers N]"
+                "Usage: erps-sim [players] [bots] [strength] [blocks] [absent] [ratings] [premades] [--seed N] [--workers N]"
             ),
         }
     }
@@ -166,6 +166,61 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 print("Blocked players", run_all(scenarios, workers));
+            }
+            "absent" => {
+                // Several worlds each, or chance looks like an effect.
+                println!("\n## Blocked and absent players, medians of 5 seeds (lowest..highest)\n");
+                println!("| scenario | matches | called off | wait median | wait 95% | wait longest | stuck | win bias | slowest round |");
+                println!("|---|--:|--:|--:|--:|--:|--:|--:|--:|");
+                let mut scenarios = Vec::new();
+                for bots in [true, false] {
+                    let counts: &[usize] = match bots {
+                        true => &[1, 5, 10, 20, 30, 50, 100, 200, 500, 5_000, 50_000],
+                        false => &[30, 100, 500, 5_000, 50_000],
+                    };
+                    for online in counts {
+                        for (name, blocked, no_show) in [
+                            ("neither", 0, 0.0),
+                            ("everybody blocks 3", 3, 0.0),
+                            ("1% absent", 0, 0.01),
+                            ("both", 3, 0.01),
+                        ] {
+                            for world in 0..5 {
+                                let mut s = scenario(*online, seed + world);
+                                s.config.bot_fill.enabled = bots;
+                                s.blocked_players = blocked;
+                                s.no_show = no_show;
+                                let kind = if bots { "bots" } else { "people only" };
+                                scenarios.push((format!("{online} online, {kind}, {name}"), s));
+                            }
+                        }
+                    }
+                }
+                for worlds in run_all(scenarios, workers).chunks(5) {
+                    let of = |value: &dyn Fn(&Quality) -> f64, digits: usize| {
+                        let mut all: Vec<f64> = worlds.iter().map(|(_, q)| value(q)).collect();
+                        all.sort_by(f64::total_cmp);
+                        format!(
+                            "{:.digits$} ({:.digits$}..{:.digits$})",
+                            all[2], all[0], all[4]
+                        )
+                    };
+                    println!(
+                        "| {} | {} | {}% | {} | {} | {} | {} | {}% | {} ms |",
+                        worlds[0].0,
+                        of(&|q| q.matches as f64, 0),
+                        of(
+                            &|q| 100.0 * q.voided as f64 / (q.voided + q.matches).max(1) as f64,
+                            1
+                        ),
+                        of(&|q| q.wait_median as f64, 0),
+                        of(&|q| q.wait_p95 as f64, 0),
+                        of(&|q| q.wait_longest as f64, 0),
+                        of(&|q| q.stuck as f64, 0),
+                        of(&|q| 100.0 * q.win_bias, 1),
+                        of(&|q| q.slowest_round_us as f64 / 1e3, 1),
+                    );
+                }
             }
             "ratings" => {
                 let mut scenarios = Vec::new();

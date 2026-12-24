@@ -858,8 +858,16 @@ async fn the_time_taken_does_not_tell_who_has_an_account() {
     );
     assert!(difference.abs() < 0.1 * known, "{difference} of {known}");
 }
+/// `PROPTEST_CASES` asks for longer runs.
+fn cases(usual: u32) -> proptest::prelude::ProptestConfig {
+    let mut config = proptest::prelude::ProptestConfig::default();
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = usual;
+    }
+    config
+}
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #![proptest_config(cases(64))]
     #[test]
     fn a_damaged_file_is_refused_or_read_but_never_guessed_at(
         at in 0usize..1000, byte: u8, cut in 0usize..200
