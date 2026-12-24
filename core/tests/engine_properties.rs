@@ -286,9 +286,9 @@ fn bots_are_off_by_default_and_spread_people_over_both_teams() {
         .bots
         .iter()
         .flatten()
-        .all(|bot| bot.level == 3 && bot.rating == 1000));
+        .all(|bot| bot.level == 2 && bot.rating == 1000));
     let alone = tickets(&[(1, 1290, 600, 60)], QueueMode::FiveVsFive);
     let game = bot_fill::fill(&alone, &policy, 1, 9).remove(0);
     assert_eq!(game.bots.iter().map(Vec::len).collect::<Vec<_>>(), [4, 5]);
-    assert!(game.bots.iter().flatten().all(|bot| bot.level == 5));
+    assert!(game.bots.iter().flatten().all(|bot| bot.level == 3));
 }

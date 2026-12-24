@@ -435,6 +435,7 @@ fn settle(game: &Playing, players: &mut [Player], config: &ErpsConfig, rng: &mut
         [&nobody[..known[0].0.len()], &nobody[..known[1].0.len()]],
         Some(winner),
         config.leaver_team_loss_scale,
+        f64::from(config.bot_fill.rating_percent) / 100.0,
         config.five_v_five_rating_basis,
         policy,
     );
@@ -503,7 +504,7 @@ mod tests {
         );
         assert!(crowd.win_bias <= 0.08 && crowd.stuck <= 5, "{crowd:?}");
         let few = run(&small(6, true));
-        assert!(few.wait_longest <= 31 && few.stuck == 0, "{few:?}");
+        assert!(few.wait_longest <= 61 && few.stuck == 0, "{few:?}");
         assert!(few.bot_matches == few.matches && few.matches > 0, "{few:?}");
     }
     #[test]

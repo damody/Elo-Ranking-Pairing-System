@@ -14,12 +14,15 @@ pub struct BotFillPolicy {
     pub enabled: bool,
     /// A party that waited this long starts a match with bots.
     pub after_seconds: u64,
-    /// With fewer people online than this, a full human match is out of reach and bots step
-    /// in after `few_online_after_seconds` instead.
+    /// With fewer people online than this, bots step in after `few_online_after_seconds`
+    /// instead. 0 turns this off.
     pub few_online: usize,
     pub few_online_after_seconds: u64,
     /// A nearby party joins that match once it waited this long.
     pub join_after_seconds: u64,
+    /// How much a match with bots counts for the ratings, in percent of a match without.
+    /// Matches with people on one side only never count.
+    pub rating_percent: u32,
     /// Rating each bot difficulty plays at: the first entry is level 1.
     pub level_ratings: Vec<i32>,
 }
@@ -27,11 +30,12 @@ impl Default for BotFillPolicy {
     fn default() -> Self {
         Self {
             enabled: false,
-            after_seconds: 90,
-            few_online: 20,
+            after_seconds: 60,
+            few_online: 0,
             few_online_after_seconds: 30,
             join_after_seconds: 10,
-            level_ratings: vec![700, 850, 1000, 1150, 1300],
+            rating_percent: 50,
+            level_ratings: vec![800, 1000, 1200],
         }
     }
 }

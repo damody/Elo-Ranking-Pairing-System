@@ -247,7 +247,7 @@ async fn one_player_gets_a_match_with_bots() {
     let server = Server::start(ErpsConfig {
         bot_fill: BotFillPolicy {
             enabled: true,
-            few_online_after_seconds: 1,
+            after_seconds: 1,
             join_after_seconds: 0,
             ..Default::default()
         },
@@ -265,7 +265,7 @@ async fn one_player_gets_a_match_with_bots() {
         .unwrap();
     let found = joined.await.unwrap();
     assert_eq!(found.bots.iter().map(Vec::len).collect::<Vec<_>>(), [4, 5]);
-    assert_eq!(found.bots[1][0].level, 3);
+    assert_eq!(found.bots[1][0].level, 2);
 }
 
 /// ERPS stops in the middle of a match and starts again from its state file. The players keep

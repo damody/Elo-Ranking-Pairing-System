@@ -1937,6 +1937,7 @@ impl AuthorityState {
             [&left[0], &left[1]],
             winner,
             self.config.leaver_team_loss_scale,
+            f64::from(self.config.bot_fill.rating_percent) / 100.0,
             basis,
             policy,
         ) else {

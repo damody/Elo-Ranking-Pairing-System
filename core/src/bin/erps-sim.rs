@@ -97,7 +97,9 @@ fn main() -> anyhow::Result<()> {
     for report in reports {
         match report.as_str() {
             "players" => {
-                let counts = [3, 10, 20, 50, 100, 200, 500, 5_000, 50_000];
+                let counts = [
+                    1, 2, 3, 5, 8, 10, 12, 15, 20, 25, 30, 50, 100, 200, 500, 5_000, 50_000,
+                ];
                 let mut scenarios = Vec::new();
                 for bots in [false, true] {
                     for online in counts {
@@ -120,6 +122,15 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 print("When bots step in", run_all(scenarios, workers));
+                let mut scenarios = Vec::new();
+                for online in [5, 10, 20, 30, 50, 200] {
+                    for join in [0, 10, 30] {
+                        let mut s = scenario(online, seed);
+                        s.config.bot_fill.join_after_seconds = join;
+                        scenarios.push((format!("{online} online, others join after {join} s"), s));
+                    }
+                }
+                print("Who joins a match with bots", run_all(scenarios, workers));
             }
             "ratings" => {
                 let mut scenarios = Vec::new();

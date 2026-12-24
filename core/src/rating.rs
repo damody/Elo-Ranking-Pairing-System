@@ -136,22 +136,22 @@ pub fn team_deltas(
 /// alone says nothing about a player.
 ///
 /// `winner` is `None` for a draw. A leaver always takes a full loss, their teammates only
-/// `leaver_team_loss_scale` of theirs. Every bot seat shrinks all changes: with three bots
-/// among ten seats a result counts 70%.
+/// `leaver_team_loss_scale` of theirs. With any bot in the match all changes are
+/// multiplied by `bot_match_scale`.
 pub fn two_team_deltas(
     sides: [Side; 2],
     left: [&[bool]; 2],
     winner: Option<usize>,
     leaver_team_loss_scale: f64,
+    bot_match_scale: f64,
     basis: RatingBasis,
     p: RatingPolicy,
 ) -> Option<[Vec<i32>; 2]> {
     if sides.iter().any(|side| side.ratings.is_empty()) {
         return None;
     }
-    let people = (sides[0].ratings.len() + sides[1].ratings.len()) as f64;
-    let bots = (sides[0].bots.len() + sides[1].bots.len()) as f64;
-    let weight = people / (people + bots);
+    let with_bots = sides.iter().any(|side| !side.bots.is_empty());
+    let weight = if with_bots { bot_match_scale } else { 1.0 };
     Some([0, 1].map(|team| {
         let (own, other) = (sides[team], sides[1 - team]);
         let score = match winner {

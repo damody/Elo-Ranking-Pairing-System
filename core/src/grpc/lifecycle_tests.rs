@@ -697,7 +697,7 @@ fn bots_fill_the_match_after_the_wait_and_only_mixed_matches_count() {
     for (people, seats, counts) in [(1, [1, 0], false), (4, [2, 2], true), (9, [5, 4], true)] {
         let (mut game, server) = Game::with_server(bots(), 5);
         game.solos(people, QueueMode::FiveVsFive);
-        game.wait(29_000);
+        game.wait(59_000);
         assert!(game.state.proposals.is_empty(), "people come first");
         game.wait(1_100);
         game.check();
@@ -709,7 +709,7 @@ fn bots_fill_the_match_after_the_wait_and_only_mixed_matches_count() {
         assert_eq!(sizes, seats);
         for team in &launch.teams {
             assert_eq!(team.player_ids.len() + team.bots.len(), 5);
-            assert!(team.bots.iter().all(|bot| bot.level == 3));
+            assert!(team.bots.iter().all(|bot| bot.level == 2));
         }
         game.report(server, match_id, pb::MatchOutcome::TeamWon, 0, &[])
             .unwrap();
@@ -728,8 +728,8 @@ fn bots_fill_the_match_after_the_wait_and_only_mixed_matches_count() {
             .copied()
             .unwrap_or(0);
         if counts {
-            // A normal first win is worth 20.
-            assert_eq!(change, (20.0 * people as f64 / 10.0).round() as i32);
+            // A normal first win is worth 20, one with bots half of that.
+            assert_eq!(change, 10);
             assert_eq!(games, 1);
         } else {
             assert_eq!((change, games), (0, 0));
@@ -737,13 +737,20 @@ fn bots_fill_the_match_after_the_wait_and_only_mixed_matches_count() {
     }
 }
 #[test]
-fn bots_wait_longer_when_enough_people_are_online() {
-    let (mut game, _) = Game::with_server(bots(), 5);
+fn bots_can_come_sooner_while_few_people_are_online() {
+    let mut config = bots();
+    config.bot_fill.few_online = 4;
+    let (mut game, _) = Game::with_server(config.clone(), 5);
+    game.solos(3, QueueMode::FiveVsFive);
+    game.wait(31_000);
+    assert_eq!(invite_everyone(&game), 3);
+
+    let (mut game, _) = Game::with_server(config, 5);
     game.solos(3, QueueMode::FiveVsFive);
     for number in 3..20 {
         game.party(number, 1);
     }
-    game.wait(89_000);
+    game.wait(59_000);
     assert!(game.state.proposals.is_empty());
     game.wait(1_100);
     assert_eq!(invite_everyone(&game), 3);
@@ -754,7 +761,7 @@ fn a_party_can_refuse_bots() {
     game.solos(3, QueueMode::FiveVsFive);
     let party = game.state.player_party[&player(1)];
     game.state.tickets.get_mut(&party).unwrap().no_bots = true;
-    game.wait(31_000);
+    game.wait(61_000);
     game.check();
     assert_eq!(invite_everyone(&game), 2);
     assert!(game.state.tickets.contains_key(&party));
@@ -1111,7 +1118,7 @@ fn random_histories_reach_every_kind_of_ending() {
 fn restored_matches_keep_their_bots() {
     let (mut game, server) = Game::with_server(bots(), 5);
     game.solos(3, QueueMode::FiveVsFive);
-    game.wait(31_000);
+    game.wait(61_000);
     game.accept_all();
     let launch = game.launches(server).remove(0);
     game.publish(server, &launch);
@@ -1124,7 +1131,7 @@ fn restored_matches_keep_their_bots() {
     assert_eq!(
         all,
         [Bot {
-            level: 3,
+            level: 2,
             rating: 1000
         }; 7]
     );
