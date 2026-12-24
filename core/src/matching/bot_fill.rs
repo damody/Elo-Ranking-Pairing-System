@@ -1,6 +1,6 @@
 //! Completes 5v5 matches with bots when too few people are queueing.
 //!
-//! Only tickets that waited `after_seconds` start such a match, so bots never replace a
+//! Only tickets that waited long enough start such a match, so bots never replace a
 //! human match that was possible. Everyone nearby who already waited a little joins in, people
 //! are spread over both teams, and bots of a fitting strength take the empty seats.
 use super::{Candidate, PartyTicket};
@@ -14,6 +14,10 @@ pub struct BotFillPolicy {
     pub enabled: bool,
     /// A party that waited this long starts a match with bots.
     pub after_seconds: u64,
+    /// With fewer people online than this, a full human match is out of reach and bots step
+    /// in after `few_online_after_seconds` instead.
+    pub few_online: usize,
+    pub few_online_after_seconds: u64,
     /// A nearby party joins that match once it waited this long.
     pub join_after_seconds: u64,
     /// Rating each bot difficulty plays at: the first entry is level 1.
@@ -23,9 +27,22 @@ impl Default for BotFillPolicy {
     fn default() -> Self {
         Self {
             enabled: false,
-            after_seconds: 60,
+            after_seconds: 90,
+            few_online: 20,
+            few_online_after_seconds: 30,
             join_after_seconds: 10,
             level_ratings: vec![700, 850, 1000, 1150, 1300],
+        }
+    }
+}
+
+impl BotFillPolicy {
+    /// The wait before bots step in with this many people online.
+    pub fn wait_seconds(&self, online: usize) -> u64 {
+        if online < self.few_online {
+            self.few_online_after_seconds
+        } else {
+            self.after_seconds
         }
     }
 }
@@ -46,7 +63,13 @@ pub struct BotMatch {
 
 /// Up to `limit` disjoint matches with bots. `tickets` are the parties left over by the human
 /// round that accept bots.
-pub fn fill(tickets: &[PartyTicket], policy: &BotFillPolicy, limit: usize) -> Vec<BotMatch> {
+pub fn fill(
+    tickets: &[PartyTicket],
+    policy: &BotFillPolicy,
+    online: usize,
+    limit: usize,
+) -> Vec<BotMatch> {
+    let after_seconds = policy.wait_seconds(online);
     let mut out = Vec::new();
     if !policy.enabled || policy.level_ratings.is_empty() {
         return out;
@@ -59,7 +82,7 @@ pub fn fill(tickets: &[PartyTicket], policy: &BotFillPolicy, limit: usize) -> Ve
     while out.len() < limit {
         let Some(first) = waiting
             .iter()
-            .position(|ticket| ticket.wait_seconds >= policy.after_seconds)
+            .position(|ticket| ticket.wait_seconds >= after_seconds)
         else {
             break;
         };

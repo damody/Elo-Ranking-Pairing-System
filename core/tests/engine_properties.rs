@@ -236,7 +236,7 @@ proptest! {
     fn bot_matches_are_complete_and_legal(specs in specs(1..=5, 120)) {
         let tickets = tickets(&specs, QueueMode::FiveVsFive);
         let policy = BotFillPolicy { enabled: true, ..Default::default() };
-        let found = bot_fill::fill(&tickets, &policy, usize::MAX);
+        let found = bot_fill::fill(&tickets, &policy, 100, usize::MAX);
         let by_id: BTreeMap<_, _> = tickets.iter().map(|t| (t.id, t)).collect();
         let mut used = BTreeSet::new();
         for game in &found {
@@ -260,19 +260,20 @@ proptest! {
             prop_assert!(spread <= group.iter().map(|t| t.search_delta).min().unwrap());
         }
         for ticket in &tickets {
-            prop_assert!(used.contains(&ticket.id) || ticket.wait_seconds < policy.after_seconds);
+            let due = ticket.wait_seconds >= policy.after_seconds;
+            prop_assert!(used.contains(&ticket.id) || !due);
         }
     }
 }
 #[test]
 fn bots_are_off_by_default_and_spread_people_over_both_teams() {
     let four = tickets(&[(1, 1000, 600, 60); 4], QueueMode::FiveVsFive);
-    assert!(bot_fill::fill(&four, &BotFillPolicy::default(), 9).is_empty());
+    assert!(bot_fill::fill(&four, &BotFillPolicy::default(), 1, 9).is_empty());
     let policy = BotFillPolicy {
         enabled: true,
         ..Default::default()
     };
-    let game = bot_fill::fill(&four, &policy, 9).remove(0);
+    let game = bot_fill::fill(&four, &policy, 1, 9).remove(0);
     assert_eq!(
         game.candidate
             .teams
@@ -287,7 +288,7 @@ fn bots_are_off_by_default_and_spread_people_over_both_teams() {
         .flatten()
         .all(|bot| bot.level == 3 && bot.rating == 1000));
     let alone = tickets(&[(1, 1290, 600, 60)], QueueMode::FiveVsFive);
-    let game = bot_fill::fill(&alone, &policy, 9).remove(0);
+    let game = bot_fill::fill(&alone, &policy, 1, 9).remove(0);
     assert_eq!(game.bots.iter().map(Vec::len).collect::<Vec<_>>(), [4, 5]);
     assert!(game.bots.iter().flatten().all(|bot| bot.level == 5));
 }

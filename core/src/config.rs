@@ -43,6 +43,7 @@ pub struct ErpsConfig {
     /// How player tokens are checked when no token map is configured.
     pub player_auth: PlayerAuth,
     /// 5v5 parties waiting this long may meet uneven teams without a rating bonus; 0 = never.
+    /// `erps-sim premades` shows no shorter waits from it, so it is off.
     pub five_v_five_relax_seconds: u64,
     /// What one player's 5v5 rating is compared with: themselves or their team's average.
     pub five_v_five_rating_basis: crate::rating::RatingBasis,
@@ -112,7 +113,7 @@ impl Default for ErpsConfig {
             server_classes: BTreeMap::new(),
             state_path: None,
             player_auth: PlayerAuth::Development,
-            five_v_five_relax_seconds: 180,
+            five_v_five_relax_seconds: 0,
             five_v_five_rating_basis: Default::default(),
             leave_credit_penalty: 10,
             leaver_team_loss_scale: 0.5,
@@ -142,7 +143,9 @@ pub enum ConfigError {
     ServerCapacity { class: String },
     #[error("{0} must be in 0..=1")]
     Share(&'static str),
-    #[error("bot_fill needs level_ratings, and join_after_seconds <= after_seconds")]
+    #[error(
+        "bot_fill needs level_ratings, and join_after_seconds must not exceed the other waits"
+    )]
     BotFill,
     #[error("TLS certificate and private key must be configured together")]
     TlsPair,
@@ -216,7 +219,8 @@ impl ErpsConfig {
         }
         if self.bot_fill.enabled
             && (self.bot_fill.level_ratings.is_empty()
-                || self.bot_fill.join_after_seconds > self.bot_fill.after_seconds)
+                || self.bot_fill.join_after_seconds > self.bot_fill.after_seconds
+                || self.bot_fill.join_after_seconds > self.bot_fill.few_online_after_seconds)
         {
             return Err(ConfigError::BotFill);
         }

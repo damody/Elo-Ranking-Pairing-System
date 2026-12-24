@@ -58,6 +58,9 @@ max_instances = 100
 # Fill 5v5 matches with bots when people waited too long.
 [bot_fill]
 enabled = true
-after_seconds = 60
+after_seconds = 90
+# With fewer people online than this, ten will not come together: use the shorter wait.
+few_online = 20
+few_online_after_seconds = 30
 join_after_seconds = 10
 level_ratings = [700, 850, 1000, 1150, 1300]

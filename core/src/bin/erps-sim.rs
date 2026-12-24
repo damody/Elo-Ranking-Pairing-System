@@ -1,0 +1,175 @@
+//! Prints how long players wait and how fair their matches are, for several player counts.
+use erps::{
+    rating::RatingBasis,
+    simulation::{run, Quality, Scenario},
+};
+
+fn scenario(online: usize, seed: u64) -> Scenario {
+    let mut scenario = Scenario {
+        online,
+        seed,
+        // Few players make few matches per hour, so small worlds run longer.
+        hours: match online {
+            0..=99 => 200.0,
+            100..=999 => 48.0,
+            1000..=9999 => 12.0,
+            _ => 4.0,
+        },
+        ..Default::default()
+    };
+    scenario.config.bot_fill.enabled = true;
+    scenario
+}
+/// Runs all scenarios on at most `workers` threads and keeps their order.
+fn run_all(scenarios: Vec<(String, Scenario)>, workers: usize) -> Vec<(String, Quality)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(vec![None; scenarios.len()]);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(scenarios.len()) {
+            scope.spawn(|| loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((name, scenario)) = scenarios.get(at) else {
+                    return;
+                };
+                let quality = run(scenario);
+                results.lock().expect("no panic while holding results")[at] =
+                    Some((name.clone(), quality));
+            });
+        }
+    });
+    let results = results
+        .into_inner()
+        .expect("no panic while holding results");
+    results.into_iter().flatten().collect()
+}
+fn print(title: &str, results: Vec<(String, Quality)>) {
+    println!("\n## {title}\n");
+    println!("| scenario | matches | with bots | people in those | wait median | wait 95% | longest | stuck | rating gap | skill range | win bias | win bias 95% | rating~skill | rating error | games | slowest round |");
+    println!("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
+    for (name, q) in results {
+        println!(
+            "| {name} | {} | {:.0}% | {:.1} | {} s | {} s | {} s | {} | {:.0} | {:.0} | {:.1}% | {:.1}% | {:.2} | {:.0} | {:.0} | {:.1} ms |",
+            q.matches,
+            100.0 * q.bot_matches as f64 / q.matches.max(1) as f64,
+            q.people_in_bot_matches,
+            q.wait_median,
+            q.wait_p95,
+            q.wait_longest,
+            q.stuck,
+            q.rating_gap,
+            q.skill_range,
+            100.0 * q.win_bias,
+            100.0 * q.win_bias_p95,
+            q.correlation,
+            q.rating_error,
+            q.games_per_player,
+            q.slowest_round_us as f64 / 1000.0,
+        );
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut seed = 1;
+    let mut workers = 12;
+    let mut args = std::env::args().skip(1);
+    let mut reports = Vec::new();
+    while let Some(arg) = args.next() {
+        let mut number = || -> anyhow::Result<u64> {
+            Ok(args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("{arg} needs a number"))?
+                .parse()?)
+        };
+        match arg.as_str() {
+            "--seed" => seed = number()?,
+            "--workers" => workers = number()?.clamp(1, 24) as usize,
+            "players" | "bots" | "ratings" | "premades" => reports.push(arg),
+            _ => anyhow::bail!(
+                "Usage: erps-sim [players] [bots] [ratings] [premades] [--seed N] [--workers N]"
+            ),
+        }
+    }
+    if reports.is_empty() {
+        reports = ["players", "bots", "ratings", "premades"]
+            .map(String::from)
+            .into();
+    }
+    for report in reports {
+        match report.as_str() {
+            "players" => {
+                let counts = [3, 10, 20, 50, 100, 200, 500, 5_000, 50_000];
+                let mut scenarios = Vec::new();
+                for bots in [false, true] {
+                    for online in counts {
+                        let mut s = scenario(online, seed);
+                        s.config.bot_fill.enabled = bots;
+                        let kind = if bots { "bots" } else { "people only" };
+                        scenarios.push((format!("{online} online, {kind}"), s));
+                    }
+                }
+                print("Players online", run_all(scenarios, workers));
+            }
+            "bots" => {
+                let mut scenarios = Vec::new();
+                for online in [10, 20, 50, 100, 200, 500] {
+                    for after in [30, 60, 90, 120, 180] {
+                        let mut s = scenario(online, seed);
+                        s.config.bot_fill.after_seconds = after;
+                        s.config.bot_fill.few_online = 0;
+                        scenarios.push((format!("{online} online, bots after {after} s"), s));
+                    }
+                }
+                print("When bots step in", run_all(scenarios, workers));
+            }
+            "ratings" => {
+                let mut scenarios = Vec::new();
+                for basis in [RatingBasis::Player, RatingBasis::Team] {
+                    for (k, first_k, first_games) in [
+                        (20.0, 40.0, 10),
+                        (20.0, 60.0, 20),
+                        (30.0, 60.0, 20),
+                        (40.0, 80.0, 20),
+                    ] {
+                        // About 25, 65 and 260 matches per player.
+                        for hours in [10.0, 25.0, 100.0] {
+                            let mut s = scenario(500, seed);
+                            s.hours = hours;
+                            s.fresh_ratings = true;
+                            s.config.five_v_five_rating_basis = basis;
+                            s.config.elo_established_k = k;
+                            s.config.elo_provisional_k = first_k;
+                            s.config.elo_provisional_matches = first_games;
+                            scenarios.push((
+                                format!(
+                                    "{basis:?}, K {k}, first {first_games}: {first_k}, {hours} h"
+                                ),
+                                s,
+                            ));
+                        }
+                    }
+                }
+                print("Everybody starts at 1000", run_all(scenarios, workers));
+            }
+            _ => {
+                let mut scenarios = Vec::new();
+                for relax in [0, 120, 180, 300] {
+                    for online in [50, 500] {
+                        for premade_share in [0.2, 0.8] {
+                            let mut s = scenario(online, seed);
+                            s.config.bot_fill.enabled = false;
+                            s.config.five_v_five_relax_seconds = relax;
+                            s.premade_share = premade_share;
+                            let share = premade_share * 100.0;
+                            scenarios.push((
+                                format!("{online} online, premades {share}%, relax {relax} s"),
+                                s,
+                            ));
+                        }
+                    }
+                }
+                print("Premades against solos", run_all(scenarios, workers));
+            }
+        }
+    }
+    Ok(())
+}

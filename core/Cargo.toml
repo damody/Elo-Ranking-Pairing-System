@@ -16,6 +16,10 @@ name = "erps-load-test"
 path = "src/bin/erps-load-test.rs"
 
 [[bin]]
+name = "erps-sim"
+path = "src/bin/erps-sim.rs"
+
+[[bin]]
 name = "erps-bench"
 path = "src/bin/erps-bench.rs"
 

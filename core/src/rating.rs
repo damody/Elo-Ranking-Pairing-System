@@ -90,10 +90,12 @@ pub fn team_update_with_completed(
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RatingBasis {
-    /// The player's own rating against the other team's average.
-    #[default]
+    /// The player's own rating against the other team's average. The strongest player of a
+    /// mixed team loses rating even when the team performs as expected, so ratings drift
+    /// together over many matches (see `erps-sim ratings`).
     Player,
     /// The player's team average against the other team's average, bots included.
+    #[default]
     Team,
 }
 /// One team of a finished match.
@@ -129,6 +131,51 @@ pub fn team_deltas(
             delta(strength, opponent, score, *completed, p)
         })
         .collect()
+}
+/// Rating changes of a two-team match, or `None` when only one side had people: beating bots
+/// alone says nothing about a player.
+///
+/// `winner` is `None` for a draw. A leaver always takes a full loss, their teammates only
+/// `leaver_team_loss_scale` of theirs. Every bot seat shrinks all changes: with three bots
+/// among ten seats a result counts 70%.
+pub fn two_team_deltas(
+    sides: [Side; 2],
+    left: [&[bool]; 2],
+    winner: Option<usize>,
+    leaver_team_loss_scale: f64,
+    basis: RatingBasis,
+    p: RatingPolicy,
+) -> Option<[Vec<i32>; 2]> {
+    if sides.iter().any(|side| side.ratings.is_empty()) {
+        return None;
+    }
+    let people = (sides[0].ratings.len() + sides[1].ratings.len()) as f64;
+    let bots = (sides[0].bots.len() + sides[1].bots.len()) as f64;
+    let weight = people / (people + bots);
+    Some([0, 1].map(|team| {
+        let (own, other) = (sides[team], sides[1 - team]);
+        let score = match winner {
+            Some(winner) if winner == team => 1.0,
+            Some(_) => 0.0,
+            None => 0.5,
+        };
+        let normal = team_deltas(own, other, score, basis, p);
+        let loss = team_deltas(own, other, 0.0, basis, p);
+        let short_handed = left[team].contains(&true);
+        normal
+            .iter()
+            .zip(loss)
+            .zip(left[team])
+            .map(|((normal, loss), left)| {
+                let change = match (*left, short_handed && *normal < 0) {
+                    (true, _) => f64::from(loss),
+                    (false, true) => f64::from(*normal) * leaver_team_loss_scale,
+                    (false, false) => f64::from(*normal),
+                };
+                (change * weight).round() as i32
+            })
+            .collect()
+    }))
 }
 pub fn free_for_all(ratings: &[i32], ranks: &[u8], p: RatingPolicy) -> Vec<i32> {
     assert_eq!(ratings.len(), ranks.len());

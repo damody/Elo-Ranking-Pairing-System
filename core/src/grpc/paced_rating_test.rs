@@ -288,7 +288,10 @@ fn paced_1000_players_match_nearby_elo_and_settle_after_ten_seconds() {
 #[test]
 fn five_v_five_live_queue_releases_structure_after_sixty_seconds() {
     let mut state = AuthorityState::new(
-        ErpsConfig::default(),
+        ErpsConfig {
+            five_v_five_rating_basis: crate::rating::RatingBasis::Player,
+            ..Default::default()
+        },
         Arc::new(crate::metrics::Metrics::default()),
     );
     let server_id = ServerId::from_uuid(uuid::Uuid::from_u128(40_001));

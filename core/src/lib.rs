@@ -20,6 +20,7 @@ pub mod resources;
 pub mod server;
 pub mod session;
 pub mod sha256;
+pub mod simulation;
 pub mod store;
 pub mod transport;
 pub mod world;

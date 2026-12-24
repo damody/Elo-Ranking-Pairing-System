@@ -244,7 +244,7 @@ async fn one_player_gets_a_match_with_bots() {
     let server = Server::start(ErpsConfig {
         bot_fill: BotFillPolicy {
             enabled: true,
-            after_seconds: 1,
+            few_online_after_seconds: 1,
             join_after_seconds: 0,
             ..Default::default()
         },

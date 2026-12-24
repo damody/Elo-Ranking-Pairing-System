@@ -1013,7 +1013,8 @@ impl AuthorityState {
             })
             .cloned()
             .collect();
-        bot_fill::fill(&left, policy, slots - found.len())
+        let online = self.last_seen.len().saturating_sub(self.offline.len());
+        bot_fill::fill(&left, policy, online, slots - found.len())
             .into_iter()
             .map(|game| (game.candidate, game.bots))
             .collect()
@@ -1866,8 +1867,7 @@ impl AuthorityState {
         self.match_again = true;
         tracing::info!(%match_id, %server_id, mode = ?proposal.mode, "match result committed");
     }
-    /// Returns whether the match counted. People who only beat bots gain nothing, and the
-    /// change shrinks with every seat a bot took.
+    /// Returns whether the match counted; see [`rating::two_team_deltas`].
     fn update_ratings(&mut self, proposal: &Proposal, outcome: &Outcome) -> bool {
         let mode = proposal.mode;
         let policy = RatingPolicy {
@@ -1889,13 +1889,14 @@ impl AuthorityState {
             }
             return true;
         }
-        if proposal.teams.iter().any(Vec::is_empty) {
-            return false;
-        }
         let no_leavers = BTreeSet::new();
         let (winner, leavers) = match outcome {
             Outcome::Ranks(ranks) => {
-                let rank = |team: usize| ranks[&proposal.teams[team][0]];
+                // A team of bots has nobody to rank; such a match does not count anyway.
+                let rank = |team: usize| {
+                    let first = proposal.teams[team].first();
+                    first.map_or(u8::MAX, |player| ranks[player])
+                };
                 let winner = match rank(0).cmp(&rank(1)) {
                     std::cmp::Ordering::Less => Some(0),
                     std::cmp::Ordering::Equal => None,
@@ -1927,29 +1928,25 @@ impl AuthorityState {
             completed: &completed[team],
             bots: &bots[team],
         };
-        let people = proposal.responses.len() as f64;
-        let bot_scale = people / (people + (bots[0].len() + bots[1].len()) as f64);
-        for team in 0..2 {
-            let score = match winner {
-                Some(winner) if winner == team => 1.0,
-                Some(_) => 0.0,
-                None => 0.5,
-            };
+        let left = [0, 1].map(|team: usize| -> Vec<bool> {
             let players = &proposal.teams[team];
-            let normal = rating::team_deltas(side(team), side(1 - team), score, basis, policy);
-            let loss = rating::team_deltas(side(team), side(1 - team), 0.0, basis, policy);
-            let short_handed = players.iter().any(|player| leavers.contains(player));
-            for (index, player) in players.iter().enumerate() {
-                let change = if leavers.contains(player) {
-                    f64::from(loss[index])
-                } else if short_handed && normal[index] < 0 {
-                    f64::from(normal[index]) * self.config.leaver_team_loss_scale
-                } else {
-                    f64::from(normal[index])
-                };
+            players.iter().map(|p| leavers.contains(p)).collect()
+        });
+        let Some(changes) = rating::two_team_deltas(
+            [side(0), side(1)],
+            [&left[0], &left[1]],
+            winner,
+            self.config.leaver_team_loss_scale,
+            basis,
+            policy,
+        ) else {
+            return false;
+        };
+        for team in 0..2 {
+            for (index, player) in proposal.teams[team].iter().enumerate() {
                 self.ratings.insert(
                     (*player, mode),
-                    ratings[team][index] + (change * bot_scale).round() as i32,
+                    ratings[team][index].saturating_add(changes[team][index]),
                 );
             }
         }
