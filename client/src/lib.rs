@@ -31,6 +31,19 @@ pub enum Error {
     #[error("protocol: {0}")]
     Protocol(&'static str),
 }
+/// [`Error::reason`] of a refused [`Client::enqueue`]: the game has to be updated.
+pub const GAME_VERSION: &str = "game-version";
+/// The same, but somebody else in the party has another version.
+pub const PARTY_GAME_VERSION: &str = "party-game-version";
+impl Error {
+    /// The server's fixed name for why it refused, where it has one.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Rpc(status) => status.metadata().get("erps-reason")?.to_str().ok(),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockedPlayer {
@@ -44,6 +57,9 @@ pub struct ConnectOptions {
     pub tls_domain: Option<String>,
     pub tls_ca_pem: Option<Vec<u8>>,
     pub connect_timeout: Duration,
+    /// What this copy of the game can play with, e.g. "9:7902f1a5f2f6ad17", up to 64 bytes.
+    /// Players only meet players and servers with the same text. Empty: not checked.
+    pub game_version: String,
 }
 impl std::fmt::Debug for ConnectOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -55,6 +71,18 @@ impl std::fmt::Debug for ConnectOptions {
     }
 }
 impl ConnectOptions {
+    #[must_use]
+    pub fn with_game_version(mut self, version: impl Into<String>) -> Self {
+        self.game_version = version.into();
+        self
+    }
+    fn api(&self) -> pb::ApiVersion {
+        let mut api = api();
+        if !self.game_version.is_empty() {
+            api.capabilities.push(format!("game:{}", self.game_version));
+        }
+        api
+    }
     pub fn plaintext_loopback(endpoint: impl Into<String>, auth_token: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
@@ -62,6 +90,7 @@ impl ConnectOptions {
             tls_domain: None,
             tls_ca_pem: None,
             connect_timeout: Duration::from_secs(5),
+            game_version: String::new(),
         }
     }
     pub fn tls(
@@ -75,6 +104,7 @@ impl ConnectOptions {
             tls_domain: Some(domain.into()),
             tls_ca_pem: None,
             connect_timeout: Duration::from_secs(5),
+            game_version: String::new(),
         }
     }
 
@@ -90,6 +120,7 @@ impl ConnectOptions {
             tls_domain: Some(domain.into()),
             tls_ca_pem: Some(ca_pem.into()),
             connect_timeout: Duration::from_secs(5),
+            game_version: String::new(),
         }
     }
 }
@@ -251,7 +282,7 @@ impl Client {
         let response = self
             .rpc
             .open_session(pb::ConnectRequest {
-                api: Some(api()),
+                api: Some(self.options.api()),
                 auth_token: self.options.auth_token.clone(),
             })
             .await?

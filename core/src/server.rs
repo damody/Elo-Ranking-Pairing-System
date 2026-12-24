@@ -64,8 +64,19 @@ pub struct Registry {
     /// What machines said they can still start, less what they were given since. A machine may
     /// have other work than ours, which its registered limits do not show.
     free: BTreeMap<ServerId, u32>,
+    /// Which game a machine runs, if it said so.
+    versions: BTreeMap<ServerId, String>,
 }
 impl Registry {
+    pub fn set_version(&mut self, id: ServerId, version: String) {
+        self.versions.insert(id, version);
+    }
+    /// Whether players of this game version can join matches of the machine. An empty version
+    /// says nothing and fits everything.
+    pub fn plays(&self, id: ServerId, version: &str) -> bool {
+        let own = self.versions.get(&id).map_or("", String::as_str);
+        own.is_empty() || version.is_empty() || own == version
+    }
     pub fn free_matches(&self, id: ServerId) -> usize {
         self.free.get(&id).map_or(usize::MAX, |free| *free as usize)
     }

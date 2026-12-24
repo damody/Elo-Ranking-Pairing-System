@@ -155,6 +155,7 @@ fn paced_1000_players_match_nearby_elo_and_settle_after_ten_seconds() {
                     enqueued_at: second,
                     queued_since_ms: now_ms(),
                     no_bots: false,
+                    version: String::new(),
                 },
             );
             state.parties.insert(party_id, party);
@@ -256,6 +257,7 @@ fn paced_1000_players_match_nearby_elo_and_settle_after_ten_seconds() {
                 enqueued_at: 70,
                 queued_since_ms: now_ms(),
                 no_bots: false,
+                version: String::new(),
             },
         );
     }
@@ -355,6 +357,7 @@ fn five_v_five_live_queue_releases_structure_after_sixty_seconds() {
                 enqueued_at: index as u64,
                 queued_since_ms: now_ms(),
                 no_bots: false,
+                version: String::new(),
             },
         );
         state.parties.insert(party.id, party);

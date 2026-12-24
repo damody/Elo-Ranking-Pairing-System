@@ -251,6 +251,28 @@ fn now_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 const UNSUPPORTED_API: &str = "unsupported API major version";
+/// Why a party cannot queue, in the metadata `erps-reason` of the refusal: its game is older
+/// (or newer) than every server's, or its members run different ones.
+pub const GAME_VERSION: &str = "game-version";
+pub const PARTY_GAME_VERSION: &str = "party-game-version";
+fn refusal(reason: &'static str, text: &str) -> Status {
+    let mut status = Status::failed_precondition(text);
+    let reason = tonic::metadata::MetadataValue::from_static(reason);
+    status.metadata_mut().insert("erps-reason", reason);
+    status
+}
+/// The game version a client or game server states as the capability `game:<version>`.
+fn game_version(api: Option<&pb::ApiVersion>) -> Result<String, Status> {
+    let stated = api.into_iter().flat_map(|api| &api.capabilities);
+    let version = stated
+        .into_iter()
+        .find_map(|name| name.strip_prefix("game:"));
+    let version = version.unwrap_or_default();
+    if version.len() > 64 {
+        return Err(Status::invalid_argument("the game version is too long"));
+    }
+    Ok(version.to_owned())
+}
 fn check_api(api: Option<&pb::ApiVersion>) -> Result<(), Status> {
     match api {
         Some(v) if v.major == 1 => Ok(()),
@@ -445,6 +467,7 @@ impl MatchmakingService for MatchmakingGrpc {
     ) -> Result<Response<pb::ConnectResponse>, Status> {
         let req = request.into_inner();
         check_api(req.api.as_ref())?;
+        let version = game_version(req.api.as_ref())?;
         let validator = self.validator.clone();
         let player = validator.validate(&req.auth_token)?;
         let profile = self
@@ -462,6 +485,7 @@ impl MatchmakingService for MatchmakingGrpc {
                     return Err(Status::unauthenticated("this account is being deleted"));
                 }
                 let token = s.open_session(player, profile);
+                s.set_version(player, version);
                 Ok(pb::ConnectResponse {
                     session_token: token,
                     player_id: player.to_string(),
@@ -738,6 +762,7 @@ impl MatchmakingService for MatchmakingGrpc {
                         "at least one valid allowed region is required",
                     ));
                 }
+                let version = s.queue_version(&eligibility.members, m, &regions)?;
                 let p = s
                     .parties
                     .get_mut(&id)
@@ -759,6 +784,7 @@ impl MatchmakingService for MatchmakingGrpc {
                     enqueued_at: s.logical_clock,
                     queued_since_ms: s.now_ms(),
                     no_bots: req.no_bots,
+                    version: version,
                 };
                 let tid = ticket.id;
                 s.tickets.insert(id, ticket);
@@ -895,6 +921,7 @@ impl GameServerService for GameServerGrpc {
         let server_id = ServerId::from_str(&req.server_id)
             .map_err(|_| Status::invalid_argument("invalid server_id"))?;
         self.validator.validate(&req.auth_token, server_id)?;
+        let version = game_version(req.api.as_ref())?;
         let value = self
             .core
             .call(move |s| {
@@ -999,6 +1026,7 @@ impl GameServerService for GameServerGrpc {
                     .map_err(|e| Status::failed_precondition(e.to_string()))?;
                 // Registration starts a new control-session handshake. Never leave the previous
                 // generation's sender eligible to receive launches during this gap.
+                s.registry.set_version(id, version);
                 s.controls.remove(&id);
                 s.recover_matches(id);
                 s.match_again = true;
@@ -2271,6 +2299,7 @@ mod tests {
                     enqueued_at: 7,
                     queued_since_ms: 7,
                     no_bots: false,
+                    version: String::new(),
                 },
             );
             state.parties.insert(party_id, party);
@@ -2627,6 +2656,7 @@ mod tests {
                         enqueued_at: 0,
                         queued_since_ms: 0,
                         no_bots: false,
+                        version: String::new(),
                     },
                 ),
                 (
@@ -2638,6 +2668,7 @@ mod tests {
                         enqueued_at: 0,
                         queued_since_ms: 0,
                         no_bots: false,
+                        version: String::new(),
                     },
                 ),
             ],
@@ -2731,6 +2762,7 @@ mod tests {
                     enqueued_at: 1,
                     queued_since_ms: 1,
                     no_bots: false,
+                    version: String::new(),
                 },
             );
         }
@@ -2758,6 +2790,7 @@ mod tests {
                 enqueued_at: 1,
                 queued_since_ms: 1,
                 no_bots: false,
+                version: String::new(),
             },
         );
         state.parties.get_mut(&party_id).unwrap().state = PartyState::Queued;

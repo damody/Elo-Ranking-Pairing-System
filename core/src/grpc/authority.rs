@@ -32,6 +32,8 @@ pub(super) struct TicketRecord {
     pub(super) enqueued_at: u64,
     pub(super) queued_since_ms: u64,
     pub(super) no_bots: bool,
+    /// Of the game, the same for the whole party; empty when nobody said.
+    pub(super) version: String,
 }
 
 /// How players reach their match.
@@ -103,6 +105,8 @@ pub(super) struct AuthorityState {
     pub(super) ratings: BTreeMap<(PlayerId, QueueMode), i32>,
     pub(super) completed_games: BTreeMap<(PlayerId, QueueMode), u32>,
     pub(super) pending_profile_saves: BTreeMap<PlayerId, PlayerProfile>,
+    /// Which game each player runs, if their client said so.
+    versions: BTreeMap<PlayerId, String>,
     pending_deleted: Vec<PlayerId>,
     /// Players whose account is being deleted; they cannot connect meanwhile.
     pub(super) leaving: BTreeSet<PlayerId>,
@@ -171,6 +175,7 @@ impl AuthorityState {
             ratings: BTreeMap::new(),
             completed_games: BTreeMap::new(),
             pending_profile_saves: BTreeMap::new(),
+            versions: BTreeMap::new(),
             pending_deleted: Vec::new(),
             leaving: BTreeSet::new(),
             pending_opened: Vec::new(),
@@ -337,6 +342,55 @@ impl AuthorityState {
         self.know(player, profile);
         token
     }
+    /// What the player's client runs now. After an update they have to queue again.
+    pub(super) fn set_version(&mut self, player: PlayerId, version: String) {
+        let party = self.player_party.get(&player).copied();
+        let queued = party.filter(|party| {
+            let ticket = self.tickets.get(party);
+            ticket.is_some_and(|ticket| ticket.version != version)
+        });
+        if let Some(party) = queued {
+            self.leave_queue(party);
+        }
+        self.versions.insert(player, version);
+    }
+    /// The game version of a party that wants to queue, or why it cannot.
+    pub(super) fn queue_version(
+        &self,
+        members: &[PlayerId],
+        mode: QueueMode,
+        regions: &[String],
+    ) -> Result<String, Status> {
+        let of = |player| self.versions.get(player).map_or("", String::as_str);
+        let version = members.first().map_or("", of);
+        if members.iter().any(|player| of(player) != version) {
+            return Err(refusal(
+                PARTY_GAME_VERSION,
+                "the party runs different versions of the game",
+            ));
+        }
+        if self.outdated(version, mode, regions) {
+            return Err(refusal(
+                GAME_VERSION,
+                "no server runs this version of the game",
+            ));
+        }
+        Ok(version.to_owned())
+    }
+    /// Whether there are servers for this queue but every one runs another version.
+    fn outdated(&self, version: &str, mode: QueueMode, regions: &[String]) -> bool {
+        let mut servers = self
+            .registry
+            .servers
+            .values()
+            .filter(|server| {
+                server.health != Health::Lost
+                    && server.modes.contains(&mode)
+                    && regions.contains(&server.region)
+            })
+            .peekable();
+        servers.peek().is_some() && !servers.any(|s| self.registry.plays(s.id, version))
+    }
     /// Takes over a stored profile. What is in memory is newer than what was loaded before
     /// this request got its turn.
     fn know(&mut self, player: PlayerId, profile: PlayerProfile) {
@@ -497,6 +551,7 @@ impl AuthorityState {
         self.request_cache.remove(&player);
         self.credit.remove(&player);
         self.blocked.remove(&player);
+        self.versions.remove(&player);
         self.recent_credit_violations.remove(&player);
         self.credit_suspended_until.remove(&player);
         self.completed_since_credit_recovery.remove(&player);
@@ -1010,6 +1065,19 @@ impl AuthorityState {
             return;
         }
         self.last_match_second = second;
+        // The servers were updated while these waited; queueing again tells them why.
+        let outdated: Vec<PartyId> = self
+            .tickets
+            .iter()
+            .filter(|(_, ticket)| {
+                !ticket.version.is_empty()
+                    && self.outdated(&ticket.version, ticket.mode, &ticket.regions)
+            })
+            .map(|(party, _)| *party)
+            .collect();
+        for party in outdated {
+            self.leave_queue(party);
+        }
         let queues: BTreeSet<_> = self
             .tickets
             .values()
@@ -1053,12 +1121,16 @@ impl AuthorityState {
         snapshot.running_instances = instances(InstanceState::Running);
     }
     /// More matches the servers of a region could start, after those already promised.
-    fn free_slots(&self, mode: QueueMode, region: &str) -> usize {
+    fn free_slots(&self, mode: QueueMode, region: &str, version: &str) -> usize {
         let free: usize = self
             .registry
             .servers
             .values()
-            .filter(|server| server.region == region && self.accepting(server))
+            .filter(|server| {
+                server.region == region
+                    && self.accepting(server)
+                    && self.registry.plays(server.id, version)
+            })
             .filter_map(|server| {
                 let cost = *server.mode_costs.get(&mode)?;
                 let capacity = server.capacity_total.saturating_sub(server.capacity_used) / cost;
@@ -1082,14 +1154,34 @@ impl AuthorityState {
                 .get(&server.id)
                 .is_none_or(|until| self.now_ms() >= *until)
     }
+    /// Matches one queue, players of different game versions apart from each other.
     pub(super) fn attempt_match_batch(&mut self, mode: QueueMode, region: &str) -> usize {
-        let slots = self.free_slots(mode, region);
+        let queued = |ticket: &&TicketRecord| {
+            ticket.mode == mode && ticket.regions.iter().any(|name| name == region)
+        };
+        let versions: BTreeSet<String> = self
+            .tickets
+            .values()
+            .filter(queued)
+            .map(|ticket| ticket.version.clone())
+            .collect();
+        versions
+            .iter()
+            .map(|version| self.match_version(mode, region, version))
+            .sum()
+    }
+    fn match_version(&mut self, mode: QueueMode, region: &str, version: &str) -> usize {
+        let slots = self.free_slots(mode, region, version);
         if slots == 0 {
             return 0;
         }
         let started = std::time::Instant::now();
         self.rebuild_ecs();
-        let tickets = self.ecs_tickets(mode, region);
+        let mut tickets = self.ecs_tickets(mode, region);
+        tickets.retain(|ticket| {
+            let ticket = self.tickets.get(&ticket.party);
+            ticket.is_some_and(|ticket| ticket.version == version)
+        });
         let policy = MatchPolicy {
             mirror_seconds: crate::matching::FIVE_V_FIVE_MIRROR_SECONDS,
             relax_seconds: match self.config.five_v_five_relax_seconds {
@@ -1352,6 +1444,11 @@ impl AuthorityState {
             .reduce(|left, right| left.intersection(&right).cloned().collect())
             .unwrap_or_default()
     }
+    fn proposal_version(&self, proposal_id: ProposalId) -> &str {
+        let saved = self.proposal_tickets.get(&proposal_id);
+        let first = saved.into_iter().flatten().next();
+        first.map_or("", |(_, ticket)| &ticket.version)
+    }
     fn tell(&self, server: ServerId, message: pb::ErpsControl) -> bool {
         let Some(control) = self.controls.get(&server) else {
             return false;
@@ -1378,6 +1475,7 @@ impl AuthorityState {
             .ok_or_else(|| Status::not_found("proposal"))?;
         let mode = proposal.mode;
         let regions = self.proposal_regions(proposal_id);
+        let version = self.proposal_version(proposal_id);
         let (server_id, cost) = self
             .registry
             .servers
@@ -1388,6 +1486,7 @@ impl AuthorityState {
                     && self.controls.contains_key(&s.id)
                     && crate::placement::active_instances(s) < usize::from(s.max_instances)
                     && self.registry.free_matches(s.id) > 0
+                    && self.registry.plays(s.id, version)
             })
             .filter_map(|s| {
                 let cost = s.mode_costs.get(&mode).copied()?;

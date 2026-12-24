@@ -919,3 +919,36 @@ async fn a_host_busy_with_other_work_gets_no_match_until_it_has_room() {
     assert_eq!(launch.teams.len(), 2);
     drop(accepting);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_player_with_another_game_version_is_told_before_queueing() {
+    let server = Server::start(ErpsConfig::default()).await;
+    let mut options = HostOptions::five_v_five(
+        server.options("host-secret").with_game_version("9:a"),
+        uuid::Uuid::from_u128(7).to_string(),
+        "tw",
+        "127.0.0.1:7000",
+        4,
+    );
+    options.mode_costs.push((QueueMode::OneVsOne, 1));
+    let (_host, _launches) = Host::connect(options).await.unwrap();
+    for (version, refused) in [("9:a", None), ("", None), ("10:b", Some("game-version"))] {
+        let options = server
+            .options(format!("player {version}"))
+            .with_game_version(version);
+        let mut client = Client::connect(options).await.unwrap();
+        let party = client.create_party("Solo").await.unwrap();
+        let regions = ["tw".to_owned()];
+        let mode = QueueMode::OneVsOne;
+        let queued = client
+            .enqueue(party.entity_id, party.revision, mode, regions)
+            .await;
+        assert_eq!(
+            queued.as_ref().err().and_then(|error| error.reason()),
+            refused
+        );
+        assert_eq!(queued.is_ok(), refused.is_none());
+    }
+    let long = server.options("long").with_game_version("x".repeat(65));
+    assert!(Client::connect(long).await.is_err());
+}

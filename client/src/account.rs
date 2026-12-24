@@ -57,11 +57,7 @@ pub enum Refusal {
 }
 impl Refusal {
     pub fn of(error: &Error) -> Self {
-        let Error::Rpc(status) = error else {
-            return Self::Unavailable;
-        };
-        let text = |name| status.metadata().get(name)?.to_str().ok();
-        match text("erps-reason").unwrap_or_default() {
+        match error.reason().unwrap_or_default() {
             "email" => Self::Email,
             "weak-password" => Self::WeakPassword,
             "wrong-login" => Self::WrongLogin,
@@ -69,9 +65,7 @@ impl Refusal {
             "wrong-code" => Self::WrongCode,
             "login-expired" => Self::LoginExpired,
             "too-many" => Self::TooManyAttempts {
-                retry_after_seconds: text("erps-retry-after-seconds")
-                    .and_then(|seconds| seconds.parse().ok())
-                    .unwrap_or(60),
+                retry_after_seconds: retry_after(error).unwrap_or(60),
             },
             "no-mail" => Self::SignUpClosed,
             "in-match" => Self::InMatch,
@@ -80,6 +74,13 @@ impl Refusal {
     }
 }
 
+fn retry_after(error: &Error) -> Option<u64> {
+    let Error::Rpc(status) = error else {
+        return None;
+    };
+    let seconds = status.metadata().get("erps-retry-after-seconds")?;
+    seconds.to_str().ok()?.parse().ok()
+}
 fn login(response: pb::LoginResponse) -> Login {
     Login {
         player_id: response.player_id,

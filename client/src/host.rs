@@ -327,7 +327,7 @@ async fn register(
     let options = &shared.options;
     let instances = shared.instances();
     rpc.register(pb::RegisterServerRequest {
-        api: Some(api()),
+        api: Some(options.connection.api()),
         auth_token: options.connection.auth_token.clone(),
         server_id: options.server_id.clone(),
         generation: options.generation,

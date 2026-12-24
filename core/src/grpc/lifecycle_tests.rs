@@ -105,6 +105,7 @@ impl Game {
             enqueued_at: self.state.logical_clock,
             queued_since_ms: self.clock.now_ms(),
             no_bots: false,
+            version: String::new(),
         };
         self.state.logical_clock += 1;
         let value = self.state.parties.get_mut(&party).unwrap();
@@ -1420,4 +1421,86 @@ fn nobody_is_matched_for_a_machine_without_room() {
     game.accept_all();
     assert_eq!(game.launches(server).len(), 1);
     game.check();
+}
+
+fn versioned(game: &mut Game, players: std::ops::Range<usize>, version: &str) {
+    for number in players {
+        let party = game.party(number, 1);
+        game.state.set_version(player(number), version.into());
+        game.queue(party, QueueMode::OneVsOne);
+        game.state.tickets.get_mut(&party).unwrap().version = version.into();
+    }
+}
+#[test]
+fn players_only_meet_their_own_game_version() {
+    let mut game = Game::new(ErpsConfig::default());
+    let (old, new) = (game.server(1, 5), game.server(2, 5));
+    game.state.registry.set_version(old, "9:a".into());
+    game.state.registry.set_version(new, "10:b".into());
+    // One too many of each, who must not be matched with each other.
+    versioned(&mut game, 0..3, "9:a");
+    versioned(&mut game, 3..6, "10:b");
+    game.tick();
+    assert_eq!(game.state.proposals.len(), 2);
+    game.accept_all();
+    for (server, own) in [(old, 0..3), (new, 3..6)] {
+        let launch = game.launches(server).remove(0);
+        let ids: Vec<_> = own.map(|n| player(n).to_string()).collect();
+        let seated = launch.teams.iter().flat_map(|team| &team.player_ids);
+        assert!(seated.into_iter().all(|id| ids.contains(id)));
+    }
+    assert_eq!(game.state.tickets.len(), 2);
+    game.check();
+}
+#[test]
+fn an_outdated_game_cannot_queue_and_is_not_left_waiting() {
+    let mut game = Game::new(ErpsConfig::default());
+    let regions = ["tw".to_owned()];
+    let ask = |game: &Game, members: &[PlayerId]| {
+        let answer = game
+            .state
+            .queue_version(members, QueueMode::OneVsOne, &regions);
+        answer.map_err(|status| {
+            status
+                .metadata()
+                .get("erps-reason")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    versioned(&mut game, 0..1, "9:a");
+    versioned(&mut game, 1..2, "10:b");
+    let party = game.party(2, 1);
+    game.queue(party, QueueMode::OneVsOne);
+    // Nobody to compare with yet: they may wait for a server.
+    assert_eq!(ask(&game, &[player(0)]), Ok("9:a".into()));
+    assert_eq!(
+        ask(&game, &[player(0), player(1)]),
+        Err(PARTY_GAME_VERSION.into())
+    );
+    assert_eq!(
+        ask(&game, &[player(0), player(2)]),
+        Err(PARTY_GAME_VERSION.into())
+    );
+    let server = game.server(1, 5);
+    // A server that says nothing takes everybody.
+    game.wait(1000);
+    assert_eq!(game.state.tickets.len(), 3);
+    game.state.registry.set_version(server, "10:b".into());
+    assert_eq!(ask(&game, &[player(0)]), Err(GAME_VERSION.into()));
+    assert_eq!(ask(&game, &[player(1)]), Ok("10:b".into()));
+    assert_eq!(ask(&game, &[player(2)]), Ok(String::new()));
+    game.wait(1000);
+    let gone = &game.state.player_party[&player(0)];
+    assert_eq!(game.state.parties[gone].state, PartyState::Idle);
+    assert_eq!(
+        game.state.tickets.len(),
+        2,
+        "only the outdated one left the queue"
+    );
+    // Updating while queued means queueing again.
+    game.state.set_version(player(1), "11:c".into());
+    assert_eq!(game.state.tickets.len(), 1);
 }
