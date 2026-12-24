@@ -497,6 +497,7 @@ impl<'a> Round<'a> {
             teams: [Vec::new(), Vec::new()],
         };
         let mut last_high = usize::MAX;
+        let mut rival_budget = RIVAL_BUDGET;
         for low in 0..=middle {
             let reach = self.rating(pool[low]) + i64::from(width);
             if reach < self.rating(anchor) {
@@ -528,7 +529,7 @@ impl<'a> Round<'a> {
                     if need[self.size(anchor)] == 0 || !enough {
                         continue;
                     }
-                    search.extremes(anchor, &by_size, [*first, *second]);
+                    search.extremes(anchor, &by_size, [*first, *second], &mut rival_budget);
                     let lists: [&[usize]; 5] = std::array::from_fn(|size| {
                         let list = &by_size[size];
                         &list[..list.len().min(usize::from(need[size]) + 2)]
@@ -559,7 +560,13 @@ struct Uneven<'r, 'a> {
 impl Uneven<'_, '_> {
     /// Tries the lowest rated tickets for the team with more premades against the highest
     /// rated for the other: if even that does not make up for the premades, nothing here does.
-    fn extremes(&mut self, anchor: usize, by_size: &[Vec<usize>; 5], shapes: [Sizes; 2]) {
+    fn extremes(
+        &mut self,
+        anchor: usize,
+        by_size: &[Vec<usize>; 5],
+        shapes: [Sizes; 2],
+        budget: &mut usize,
+    ) {
         let advantage = |shape: &Sizes| -> i32 {
             (1..=5)
                 .map(|size| {
@@ -568,27 +575,78 @@ impl Uneven<'_, '_> {
                 .sum()
         };
         let strong = usize::from(advantage(&shapes[1]) > advantage(&shapes[0]));
-        let anchor_size = self.round.size(anchor);
+        let mut sorted = by_size.clone();
+        for list in &mut sorted {
+            list.sort_by_key(|index| self.round.rating(*index));
+        }
         for home in 0..2 {
-            if shapes[home][anchor_size] == 0 {
-                continue;
+            if shapes[home][self.round.size(anchor)] > 0 {
+                let left_out = &mut [Vec::new(), Vec::new()];
+                self.extreme((anchor, home), strong, &sorted, shapes, left_out, budget);
             }
-            self.teams = [Vec::new(), Vec::new()];
-            self.teams[home].push(anchor);
-            for (size, list) in by_size.iter().enumerate() {
-                let mut open = [usize::from(shapes[0][size]), usize::from(shapes[1][size])];
-                if size == anchor_size {
-                    open[home] -= 1;
-                }
-                let mut others: Vec<usize> =
-                    list.iter().copied().filter(|i| *i != anchor).collect();
-                others.sort_by_key(|index| self.round.rating(*index));
-                self.teams[strong].extend(&others[..open[strong]]);
-                self.teams[1 - strong].extend(&others[others.len() - open[1 - strong]..]);
-            }
-            self.score();
         }
         self.teams = [Vec::new(), Vec::new()];
+    }
+    /// One such pairing without the tickets left out of each team. While blocked players
+    /// share a team, one of them has to go, so it tries again without the one and the other.
+    fn extreme(
+        &mut self,
+        (anchor, home): (usize, usize),
+        strong: usize,
+        by_size: &[Vec<usize>; 5],
+        shapes: [Sizes; 2],
+        left_out: &mut [Vec<usize>; 2],
+        budget: &mut usize,
+    ) {
+        let mut teams = [Vec::new(), Vec::new()];
+        teams[home].push(anchor);
+        for (size, list) in by_size.iter().enumerate() {
+            let mut open = [usize::from(shapes[0][size]), usize::from(shapes[1][size])];
+            if size == self.round.size(anchor) {
+                open[home] -= 1;
+            }
+            let free = |team: usize, other: &[usize], index: usize| {
+                index != anchor && !other.contains(&index) && !left_out[team].contains(&index)
+            };
+            let weak = 1 - strong;
+            let lowest = list.iter().copied();
+            let lowest: Vec<usize> = lowest
+                .filter(|index| free(strong, &[], *index))
+                .take(open[strong])
+                .collect();
+            let highest = list.iter().rev().copied();
+            let highest: Vec<usize> = highest
+                .filter(|index| free(weak, &lowest, *index))
+                .take(open[weak])
+                .collect();
+            if lowest.len() < open[strong] || highest.len() < open[weak] {
+                return;
+            }
+            teams[strong].extend(lowest);
+            teams[weak].extend(highest.into_iter().rev());
+        }
+        let tickets = self.round.tickets;
+        let at_odds = (0..if self.round.blocks { 2 } else { 0 }).find_map(|team| {
+            let group: &[usize] = &teams[team];
+            group.iter().enumerate().find_map(|(at, one)| {
+                let avoided = |other: &&usize| tickets[*one].avoids(&tickets[**other]);
+                let other = group[at + 1..].iter().find(avoided)?;
+                Some((team, [*one, *other]))
+            })
+        });
+        let Some((team, pair)) = at_odds else {
+            self.teams = teams;
+            return self.score();
+        };
+        for index in pair {
+            if index == anchor || *budget == 0 {
+                continue;
+            }
+            *budget -= 1;
+            left_out[team].push(index);
+            self.extreme((anchor, home), strong, by_size, shapes, left_out, budget);
+            left_out[team].pop();
+        }
     }
     /// Assigns the tickets of each size list to the first team, the second team or neither.
     fn fill(
