@@ -23,7 +23,9 @@ pub struct BotFillPolicy {
     /// How much a match with bots counts for the ratings, in percent of a match without.
     /// Matches with people on one side only never count.
     pub rating_percent: u32,
-    /// Rating each bot difficulty plays at: the first entry is level 1.
+    /// Rating each bot difficulty plays at: the first entry is level 1. Leave it empty while
+    /// that is unknown: every bot then is level 1 and counts as the average person of its
+    /// match, so only people decide the rating changes.
     pub level_ratings: Vec<i32>,
 }
 impl Default for BotFillPolicy {
@@ -35,7 +37,7 @@ impl Default for BotFillPolicy {
             few_online_after_seconds: 30,
             join_after_seconds: 10,
             rating_percent: 50,
-            level_ratings: vec![800, 1000, 1200],
+            level_ratings: Vec::new(),
         }
     }
 }
@@ -75,7 +77,7 @@ pub fn fill(
 ) -> Vec<BotMatch> {
     let after_seconds = policy.wait_seconds(online);
     let mut out = Vec::new();
-    if !policy.enabled || policy.level_ratings.is_empty() {
+    if !policy.enabled {
         return out;
     }
     let mut waiting: Vec<&PartyTicket> = tickets
@@ -200,7 +202,7 @@ fn assemble(group: &[&PartyTicket], policy: &BotFillPolicy) -> BotMatch {
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, rating)| (i64::from(**rating) - wanted).abs())
-                .map_or((0, 0), |(level, rating)| (level, *rating));
+                .map_or((0, target as i32), |(level, rating)| (level, *rating));
             vec![
                 Bot {
                     level: level as u32 + 1,

@@ -65,5 +65,6 @@ few_online_after_seconds = 30
 join_after_seconds = 10
 # A match with bots changes ratings by this share of a normal one. People on one side only: never.
 rating_percent = 50
-# What each bot difficulty is worth, weakest first. Not yet measured in real matches.
-level_ratings = [800, 1000, 1200]
+# What each bot difficulty is worth, weakest first, for example [800, 1000, 1200]. Empty while
+# there is one difficulty of unknown strength: bots then count as the average person of the match.
+level_ratings = []

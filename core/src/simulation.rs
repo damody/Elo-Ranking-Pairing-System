@@ -36,6 +36,8 @@ pub struct Scenario {
     pub break_minutes: f64,
     /// Chance that one player misses or refuses a ready check.
     pub refusal: f64,
+    /// True strength of every bot; `None` lets them play exactly as the matchmaker assumes.
+    pub bot_skill: Option<f64>,
     pub config: ErpsConfig,
 }
 impl Default for Scenario {
@@ -52,6 +54,7 @@ impl Default for Scenario {
             match_minutes: (20.0, 35.0),
             break_minutes: 3.0,
             refusal: 0.01,
+            bot_skill: None,
             config: ErpsConfig::default(),
         }
     }
@@ -179,7 +182,7 @@ pub fn run(scenario: &Scenario) -> Quality {
                     let Some(game) = playing.remove(&id) else {
                         continue;
                     };
-                    settle(&game, &mut players, config, &mut rng);
+                    settle(&game, &mut players, scenario, &mut rng);
                     for group in game.groups {
                         let pause = -(1.0 - rng.unit()).ln() * scenario.break_minutes * 60.0;
                         agenda.push(Reverse((now + 1 + pause as u64, What::Queue(group))));
@@ -284,7 +287,7 @@ pub fn run(scenario: &Scenario) -> Quality {
                 }
                 gaps.push(f64::from(gap));
                 ranges.push(skills().fold(f64::MIN, f64::max) - skills().fold(f64::MAX, f64::min));
-                biases.push((chance(&teams, &bots, &players) - 0.5).abs());
+                biases.push((chance(&teams, &bots, &players, scenario.bot_skill) - 0.5).abs());
             }
             playing.insert(
                 started,
@@ -403,16 +406,28 @@ fn ticket(
         wait_seconds,
     })
 }
-/// True chance of the first team. Bots play exactly at the rating of their level.
-fn chance(teams: &[Vec<usize>; 2], bots: &[Vec<i32>; 2], players: &[Player]) -> f64 {
+/// True chance of the first team.
+fn chance(
+    teams: &[Vec<usize>; 2],
+    bots: &[Vec<i32>; 2],
+    players: &[Player],
+    bot_skill: Option<f64>,
+) -> f64 {
     let strength = [0, 1].map(|side: usize| {
         let people: f64 = teams[side].iter().map(|p| players[*p].skill).sum();
-        (people + bots[side].iter().map(|r| f64::from(*r)).sum::<f64>()) / 5.0
+        (people
+            + bots[side]
+                .iter()
+                .map(|r| bot_skill.unwrap_or(f64::from(*r)))
+                .sum::<f64>())
+            / 5.0
     });
     1.0 / (1.0 + 10f64.powf((strength[1] - strength[0]) / 400.0))
 }
-fn settle(game: &Playing, players: &mut [Player], config: &ErpsConfig, rng: &mut Rng) {
-    let winner = usize::from(rng.unit() >= chance(&game.teams, &game.bots, players));
+fn settle(game: &Playing, players: &mut [Player], scenario: &Scenario, rng: &mut Rng) {
+    let config = &scenario.config;
+    let winner =
+        usize::from(rng.unit() >= chance(&game.teams, &game.bots, players, scenario.bot_skill));
     let of = |side: usize| -> (Vec<i32>, Vec<u32>) {
         let team = game.teams[side].iter().map(|p| &players[*p]);
         team.map(|p| (p.rating, p.games)).unzip()

@@ -715,7 +715,7 @@ fn bots_fill_the_match_after_the_wait_and_only_mixed_matches_count() {
         assert_eq!(sizes, seats);
         for team in &launch.teams {
             assert_eq!(team.player_ids.len() + team.bots.len(), 5);
-            assert!(team.bots.iter().all(|bot| bot.level == 2));
+            assert!(team.bots.iter().all(|bot| bot.level == 1));
         }
         game.report(server, match_id, pb::MatchOutcome::TeamWon, 0, &[])
             .unwrap();
@@ -1137,7 +1137,7 @@ fn restored_matches_keep_their_bots() {
     assert_eq!(
         all,
         [Bot {
-            level: 2,
+            level: 1,
             rating: 1000
         }; 7]
     );

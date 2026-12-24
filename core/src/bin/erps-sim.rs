@@ -18,6 +18,8 @@ fn scenario(online: usize, seed: u64) -> Scenario {
         ..Default::default()
     };
     scenario.config.bot_fill.enabled = true;
+    // One difficulty that knows nothing about the people: as good as the average player.
+    scenario.bot_skill = Some(1000.0);
     scenario
 }
 /// Runs all scenarios on at most `workers` threads and keeps their order.
@@ -83,14 +85,14 @@ fn main() -> anyhow::Result<()> {
         match arg.as_str() {
             "--seed" => seed = number()?,
             "--workers" => workers = number()?.clamp(1, 24) as usize,
-            "players" | "bots" | "ratings" | "premades" => reports.push(arg),
+            "players" | "bots" | "strength" | "ratings" | "premades" => reports.push(arg),
             _ => anyhow::bail!(
-                "Usage: erps-sim [players] [bots] [ratings] [premades] [--seed N] [--workers N]"
+                "Usage: erps-sim [players] [bots] [strength] [ratings] [premades] [--seed N] [--workers N]"
             ),
         }
     }
     if reports.is_empty() {
-        reports = ["players", "bots", "ratings", "premades"]
+        reports = ["players", "bots", "strength", "ratings", "premades"]
             .map(String::from)
             .into();
     }
@@ -131,6 +133,17 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 print("Who joins a match with bots", run_all(scenarios, workers));
+            }
+            "strength" => {
+                let mut scenarios = Vec::new();
+                for online in [10, 30, 200, 500] {
+                    for skill in [600.0, 800.0, 1000.0, 1200.0] {
+                        let mut s = scenario(online, seed);
+                        s.bot_skill = Some(skill);
+                        scenarios.push((format!("{online} online, bots play like {skill}"), s));
+                    }
+                }
+                print("Bots of unknown strength", run_all(scenarios, workers));
             }
             "ratings" => {
                 let mut scenarios = Vec::new();

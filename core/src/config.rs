@@ -144,7 +144,7 @@ pub enum ConfigError {
     #[error("{0} must be in 0..=1")]
     Share(&'static str),
     #[error(
-        "bot_fill needs level_ratings, join_after_seconds must not exceed the other waits and rating_percent must be at most 100"
+        "bot_fill: join_after_seconds must not exceed the other waits and rating_percent must be at most 100"
     )]
     BotFill,
     #[error("TLS certificate and private key must be configured together")]
@@ -218,8 +218,7 @@ impl ErpsConfig {
             return Err(ConfigError::Share("leaver_team_loss_scale"));
         }
         if self.bot_fill.enabled
-            && (self.bot_fill.level_ratings.is_empty()
-                || self.bot_fill.rating_percent > 100
+            && (self.bot_fill.rating_percent > 100
                 || self.bot_fill.join_after_seconds > self.bot_fill.after_seconds
                 || self.bot_fill.join_after_seconds > self.bot_fill.few_online_after_seconds)
         {
