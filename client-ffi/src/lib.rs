@@ -1,7 +1,7 @@
 //! Versioned C ABI poll facade over `erps-client`.
 #![allow(clippy::missing_safety_doc)] // Pointer validity is specified in the public C header.
 
-use erps_client::{Client, ConnectOptions, Event, QueueMode};
+use erps_client::{Bot, Client, ConnectOptions, Event, QueueMode};
 use parking_lot::Mutex;
 use std::{
     ffi::{c_char, CStr, CString},
@@ -32,6 +32,8 @@ pub struct ErpsClient {
     event_stream_failed: Arc<AtomicBool>,
     poll_thread: Mutex<Option<ThreadId>>,
     last_error: Arc<Mutex<CString>>,
+    /// What `erps_client_last_error` handed out.
+    returned_error: Mutex<CString>,
 }
 pub struct ErpsEvent {
     kind: u32,
@@ -58,6 +60,7 @@ pub struct ErpsEvent {
     queue_mode: u32,
     allowed_regions: Vec<CString>,
     teams: Vec<Vec<CString>>,
+    bots: Vec<Vec<Bot>>,
 }
 pub struct ErpsPlayer {
     id: CString,
@@ -129,6 +132,7 @@ fn mapped_event(event: Event) -> ErpsEvent {
             queue_mode: 0,
             allowed_regions: Vec::new(),
             teams: Vec::new(),
+            bots: Vec::new(),
         },
         Event::Proposal {
             proposal_id,
@@ -158,11 +162,13 @@ fn mapped_event(event: Event) -> ErpsEvent {
             queue_mode: 0,
             allowed_regions: Vec::new(),
             teams: Vec::new(),
+            bots: Vec::new(),
         },
         Event::Matched {
             match_id,
             mode,
             teams,
+            bots,
             endpoint,
             connection_token,
         } => ErpsEvent {
@@ -193,6 +199,7 @@ fn mapped_event(event: Event) -> ErpsEvent {
                 .into_iter()
                 .map(|team| team.into_iter().map(cstring).collect())
                 .collect(),
+            bots,
         },
         Event::ServerLost { match_id } => ErpsEvent {
             kind: 4,
@@ -219,16 +226,21 @@ fn mapped_event(event: Event) -> ErpsEvent {
             queue_mode: 0,
             allowed_regions: Vec::new(),
             teams: Vec::new(),
+            bots: Vec::new(),
         },
         Event::State(v) => {
             let profile = v.profile.as_ref();
+            let (teams, bots, endpoint, connection_token) =
+                v.current_match.map_or_else(Default::default, |m| {
+                    (m.teams, m.bots, m.endpoint, m.connection_token)
+                });
             ErpsEvent {
                 kind: 5,
                 deadline_ms: v.proposal_deadline_ms.unwrap_or(0),
                 entity_id: cstring(v.player_id),
                 revision: 0,
-                endpoint: cstring(""),
-                connection_token: cstring(""),
+                endpoint: cstring(endpoint),
+                connection_token: cstring(connection_token),
                 party_id: cstring(v.party.as_ref().map_or("", |party| party.id.as_str())),
                 ticket_id: cstring(v.ticket_id.unwrap_or_default()),
                 proposal_id: cstring(v.proposal_id.unwrap_or_default()),
@@ -266,7 +278,11 @@ fn mapped_event(event: Event) -> ErpsEvent {
                 credit_suspended_until_ms: v.credit_suspended_until_ms.unwrap_or(0),
                 queue_mode: v.queue_mode.map_or(0, ffi_mode),
                 allowed_regions: v.allowed_regions.into_iter().map(cstring).collect(),
-                teams: Vec::new(),
+                teams: teams
+                    .into_iter()
+                    .map(|team| team.into_iter().map(cstring).collect())
+                    .collect(),
+                bots,
             }
         }
         Event::ProposalCancelled {
@@ -300,6 +316,7 @@ fn mapped_event(event: Event) -> ErpsEvent {
             queue_mode: 0,
             allowed_regions: Vec::new(),
             teams: Vec::new(),
+            bots: Vec::new(),
         },
     }
 }
@@ -365,7 +382,9 @@ unsafe fn create_client(
         let Some(auth) = text(auth_token) else {
             return ERPS_INVALID_ARGUMENT;
         };
+        // One player needs very little; the default would start a thread per CPU core.
         let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
         {
@@ -393,6 +412,7 @@ unsafe fn create_client(
             event_stream_failed: Arc::new(AtomicBool::new(false)),
             poll_thread: Mutex::new(None),
             last_error: Arc::new(Mutex::new(cstring(""))),
+            returned_error: Mutex::new(cstring("")),
         });
         *out = Box::into_raw(value);
         ERPS_OK
@@ -621,6 +641,18 @@ pub unsafe extern "C" fn erps_client_enqueue(
     mode: u32,
     region: *const c_char,
 ) -> i32 {
+    erps_client_enqueue_with(client, party_id, revision, mode, region, 1)
+}
+/// Like `erps_client_enqueue`; with `allow_bots` 0 the party only accepts people.
+#[no_mangle]
+pub unsafe extern "C" fn erps_client_enqueue_with(
+    client: *mut ErpsClient,
+    party_id: *const c_char,
+    revision: u64,
+    mode: u32,
+    region: *const c_char,
+    allow_bots: u32,
+) -> i32 {
     ffi(|| {
         let Some(c) = client.as_ref() else {
             return ERPS_INVALID_ARGUMENT;
@@ -635,10 +667,13 @@ pub unsafe extern "C" fn erps_client_enqueue(
             _ => return ERPS_INVALID_ARGUMENT,
         };
         let mut network = c.client.lock();
-        match c
-            .runtime
-            .block_on(network.enqueue(party, revision, mode, [region.to_owned()]))
-        {
+        match c.runtime.block_on(network.enqueue_with(
+            party,
+            revision,
+            mode,
+            [region.to_owned()],
+            allow_bots != 0,
+        )) {
             Ok(_) => ERPS_OK,
             Err(error) => {
                 *c.last_error.lock() = cstring(error.to_string());
@@ -981,11 +1016,42 @@ pub unsafe extern "C" fn erps_event_team_player_id(
     })
 }
 #[no_mangle]
+pub unsafe extern "C" fn erps_event_team_bot_count(
+    event: *const ErpsEvent,
+    team_index: usize,
+) -> usize {
+    ffi_value(0, || {
+        event
+            .as_ref()
+            .and_then(|v| v.bots.get(team_index))
+            .map_or(0, Vec::len)
+    })
+}
+/// Difficulty from 1; 0 for an invalid index.
+#[no_mangle]
+pub unsafe extern "C" fn erps_event_team_bot_level(
+    event: *const ErpsEvent,
+    team_index: usize,
+    bot_index: usize,
+) -> u32 {
+    ffi_value(0, || {
+        event
+            .as_ref()
+            .and_then(|v| v.bots.get(team_index)?.get(bot_index))
+            .map_or(0, |bot| bot.level)
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn erps_client_last_error(client: *const ErpsClient) -> *const c_char {
     ffi_value(ptr::null(), || {
-        client
-            .as_ref()
-            .map_or(ptr::null(), |value| value.last_error.lock().as_ptr())
+        client.as_ref().map_or(ptr::null(), |v| {
+            // The event thread may replace `last_error` at any time, so callers get a copy
+            // that only the next call of this function replaces.
+            let current = v.last_error.lock().clone();
+            let mut returned = v.returned_error.lock();
+            *returned = current;
+            returned.as_ptr()
+        })
     })
 }
 #[no_mangle]

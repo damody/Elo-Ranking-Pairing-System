@@ -20,6 +20,7 @@ pub fn build_world(config: &ErpsConfig) -> World {
     world.register::<TicketIdentity>();
     world.register::<TicketMode>();
     world.register::<TicketRegions>();
+    world.register::<TicketRoster>();
     world.register::<EnqueuedAt>();
     world.register::<SearchRange>();
     world.register::<BucketOwner>();

@@ -1,17 +1,25 @@
 //! Rating and credit profile provider boundary.
 
-use crate::{components::QueueMode, id::PlayerId};
+use crate::{
+    components::QueueMode,
+    id::{MatchId, PartyId, PlayerId, ServerId, TicketId},
+    matching::bot_fill::Bot,
+};
 use async_trait::async_trait;
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlayerProfile {
     pub ratings: BTreeMap<QueueMode, i32>,
     pub completed_matches: BTreeMap<QueueMode, u32>,
     pub credit: u8,
     pub recent_credit_violations: u32,
+    pub completed_since_credit_recovery: u32,
+    pub credit_suspended_until_ms: u64,
 }
 impl Default for PlayerProfile {
     fn default() -> Self {
@@ -24,6 +32,8 @@ impl Default for PlayerProfile {
             completed_matches: BTreeMap::new(),
             credit: 100,
             recent_credit_violations: 0,
+            completed_since_credit_recovery: 0,
+            credit_suspended_until_ms: 0,
         }
     }
 }
@@ -36,6 +46,40 @@ pub enum ProfileError {
     Conflict,
 }
 
+/// A match its players can already join. Enough to settle it after a restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchRecord {
+    pub id: MatchId,
+    pub server: ServerId,
+    pub mode: QueueMode,
+    pub teams: Vec<Vec<PlayerId>>,
+    pub bots: Vec<Vec<Bot>>,
+    pub parties: BTreeMap<PlayerId, PartyId>,
+    pub tickets: Vec<TicketId>,
+    pub endpoint: String,
+    pub shared_token: String,
+    pub player_tokens: BTreeMap<PlayerId, String>,
+    pub started_at_ms: u64,
+}
+
+/// Everything one step of the authority wants stored. It must be stored as a whole or not at
+/// all: a match result closes the match and changes ratings together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Changes {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<PlayerId, PlayerProfile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub opened: Vec<MatchRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<MatchId>,
+}
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.profiles.is_empty() && self.opened.is_empty() && self.closed.is_empty()
+    }
+}
+
 #[async_trait]
 pub trait PlayerProfileProvider: Send + Sync {
     async fn load(&self, player: PlayerId) -> Result<PlayerProfile, ProfileError>;
@@ -45,6 +89,17 @@ pub trait PlayerProfileProvider: Send + Sync {
         expected: Option<PlayerProfile>,
         updated: PlayerProfile,
     ) -> Result<(), ProfileError>;
+    /// Stores one step. Providers without match storage only keep the profiles.
+    async fn commit(&self, changes: &Changes) -> Result<(), ProfileError> {
+        for (player, profile) in &changes.profiles {
+            self.save(*player, None, profile.clone()).await?;
+        }
+        Ok(())
+    }
+    /// Matches that were running when the previous process stopped.
+    fn open_matches(&self) -> Vec<MatchRecord> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone, Default)]

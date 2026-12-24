@@ -2,10 +2,7 @@
 use crate::{
     components::QueueMode,
     id::{MatchId, PartyId, PlayerId, ServerGeneration, ServerId, TicketId},
-    matching::{
-        claim::Claims, five_v_five, free_for_all, one_v_one, snapshot::CandidateSnapshot,
-        PartyTicket,
-    },
+    matching::{claim::Claims, engine, MatchPolicy, PartyTicket},
     placement,
     proposal::{Proposal, ProposalState},
     server::{GameServer, Health, Registry, ServerLimits},
@@ -420,12 +417,8 @@ fn runtime_registry(generated: &[Server]) -> Registry {
     }
     registry
 }
-fn candidate_for(
-    group: &[&Party],
-    mode: QueueMode,
-    workers: usize,
-) -> Option<crate::matching::Candidate> {
-    let tickets = group
+fn candidate_for(group: &[&Party], mode: QueueMode) -> Option<crate::matching::Candidate> {
+    let tickets: Vec<_> = group
         .iter()
         .enumerate()
         .map(|(index, party)| PartyTicket {
@@ -448,14 +441,9 @@ fn candidate_for(
             wait_seconds: 0,
         })
         .collect();
-    let snapshot = CandidateSnapshot::new(tickets);
-    let candidates =
-        crate::matching::dispatcher::generate(&snapshot, workers, 1024, |items| match mode {
-            QueueMode::OneVsOne => one_v_one::build(items),
-            QueueMode::FiveVsFive => five_v_five::build(items, 1024),
-            QueueMode::FreeForAll => free_for_all::build(items, 1024),
-        });
-    candidates.into_iter().next()
+    engine::round(&tickets, mode, MatchPolicy::default(), 1)
+        .into_iter()
+        .next()
 }
 fn registry_diagnostics(registry: &Registry) -> Vec<String> {
     registry
@@ -522,7 +510,7 @@ pub fn run(config: ScenarioConfig) -> Result<LoadReport, String> {
             group.push(p);
             if count == target {
                 let operation_started = Instant::now();
-                let Some(candidate) = candidate_for(&group, mode, config.workers) else {
+                let Some(candidate) = candidate_for(&group, mode) else {
                     failures += 1;
                     diagnostics.push(format!("{mode:?}: no candidate for complete roster"));
                     group.clear();
@@ -696,7 +684,7 @@ pub fn run(config: ScenarioConfig) -> Result<LoadReport, String> {
         p50_us: percentile(50),
         p95_us: percentile(95),
         p99_us: percentile(99),
-        rust_version: "rust-1.95-toolchain".into(),
+        rust_version: env!("ERPS_RUSTC_VERSION").into(),
         operating_system: std::env::consts::OS.into(),
         cpu_arch: std::env::consts::ARCH.into(),
         cpu_model: std::env::var("PROCESSOR_IDENTIFIER")
@@ -1330,6 +1318,7 @@ mod tests {
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
+                    bots: vec![],
                 },
                 pb::Team {
                     team_index: 1,
@@ -1337,6 +1326,7 @@ mod tests {
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
+                    bots: vec![],
                 },
             ],
             ..Default::default()
@@ -1374,6 +1364,7 @@ mod tests {
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
+                    bots: vec![],
                 },
                 pb::Team {
                     team_index: 1,
@@ -1381,6 +1372,7 @@ mod tests {
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
+                    bots: vec![],
                 },
             ],
             ..Default::default()

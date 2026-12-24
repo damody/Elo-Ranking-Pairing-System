@@ -16,16 +16,19 @@ message InviteResponse { string token = 1; int64 expires_at_ms = 2; }
 message JoinPartyRequest { MutationMeta meta = 1; string invite_token = 2; }
 message RenamePartyRequest { MutationMeta meta = 1; string party_id = 2; uint64 revision = 3; string name = 4; }
 message MemberRequest { MutationMeta meta = 1; string party_id = 2; uint64 revision = 3; string player_id = 4; }
-message EnqueueRequest { MutationMeta meta = 1; string party_id = 2; uint64 revision = 3; QueueMode mode = 4; repeated string allowed_regions = 5; }
+message EnqueueRequest { MutationMeta meta = 1; string party_id = 2; uint64 revision = 3; QueueMode mode = 4; repeated string allowed_regions = 5; bool no_bots = 6; }
 message ProposalResponseRequest { MutationMeta meta = 1; string proposal_id = 2; }
 message StateRequest { string session_token = 1; ApiVersion api = 2; }
 message WatchEventsRequest { string session_token = 1; ApiVersion api = 2; }
 message OperationResult { bool accepted = 1; string code = 2; string message = 3; string entity_id = 4; uint64 revision = 5; }
 message PlayerView { string player_id = 1; int32 rating = 2; uint32 credit = 3; int32 rating_one_v_one = 4; int32 rating_five_v_five = 5; int32 rating_free_for_all = 6; }
 message PartyView { string party_id = 1; string name = 2; string leader_id = 3; repeated PlayerView members = 4; uint64 revision = 5; string state = 6; }
-message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; }
+message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; }
 message MatchEvent { string match_id = 1; QueueMode mode = 2; repeated Team teams = 3; string endpoint = 4; string connection_token = 5; }
-message Team { uint32 team_index = 1; repeated string player_ids = 2; }
+// Teams list people in player_ids and computer players in bots.
+message Team { uint32 team_index = 1; repeated string player_ids = 2; repeated Bot bots = 3; }
+// level starts at 1 (weakest); rating is the strength the level is assumed to have.
+message Bot { uint32 level = 1; int32 rating = 2; }
 message ProposalCancelledEvent { string proposal_id = 1; string reason = 2; uint32 credit = 3; bool eligible = 4; int64 credit_suspended_until_ms = 5; }
 message ClientEvent { oneof event { PartyView party = 1; string proposal_id = 2; MatchEvent matched = 3; string server_lost_match_id = 4; ClientState state = 5; ProposalCancelledEvent proposal_cancelled = 6; } int64 deadline_ms = 10; }
 
@@ -38,8 +41,18 @@ message Heartbeat { uint32 capacity_used = 1; uint32 running_instances = 2; }
 message LaunchResult { string match_id = 1; string state = 2; string endpoint = 3; string connection_token = 4; string reason = 5; }
 message PlayerPlacement { string player_id = 1; uint32 rank = 2; }
 message MatchResult { string match_id = 1; repeated PlayerPlacement placements = 2; }
-message ErpsControl { oneof message { LaunchMatch launch = 1; string shutdown_reason = 2; string match_result_ack = 3; } }
-message LaunchMatch { string match_id = 1; QueueMode mode = 2; repeated Team teams = 3; uint32 reserved_cost = 4; }
+message ErpsControl { oneof message { LaunchMatch launch = 1; string shutdown_reason = 2; string match_result_ack = 3; }
+  // This match is off: stop it, or do not start it. Set without any of the messages above.
+  string cancel_match_id = 4; }
+message LaunchMatch { string match_id = 1; QueueMode mode = 2; repeated Team teams = 3; uint32 reserved_cost = 4; repeated PlayerView players = 5; }
+// Opens a launched match to its players, each with a private connection token. May be sent
+// again to change the address or a token; players get the new values at once.
+message PublishMatchRequest { ApiVersion api = 1; string auth_token = 2; string server_id = 3; uint64 generation = 4; string match_id = 5; string endpoint = 6; repeated PlayerAccess players = 7; }
+message PlayerAccess { string player_id = 1; string connection_token = 2; }
+enum MatchOutcome { MATCH_OUTCOME_UNSPECIFIED = 0; MATCH_OUTCOME_TEAM_WON = 1; MATCH_OUTCOME_DRAW = 2; MATCH_OUTCOME_NO_CONTEST = 3; }
+// Result of a two-team match. leaver_ids left for good before the end. Repeating a report is
+// safe: code is ALREADY_SETTLED and nothing changes.
+message MatchReport { ApiVersion api = 1; string auth_token = 2; string server_id = 3; uint64 generation = 4; string match_id = 5; MatchOutcome outcome = 6; uint32 winning_team = 7; repeated string leaver_ids = 8; }
 message ReconcileRequest { string server_id = 1; uint64 generation = 2; repeated InstanceState instances = 3; string auth_token = 4; ApiVersion api = 5; }
 message ServerList { repeated ServerSummary servers = 1; }
 message ServerSummary { string server_id = 1; string health = 2; uint32 capacity_total = 3; uint32 capacity_used = 4; uint32 max_instances = 5; uint32 running_instances = 6; }
@@ -83,5 +96,7 @@ service GameServerService {
   rpc Register(RegisterServerRequest) returns (RegisterServerResponse);
   rpc ControlStream(stream ServerControl) returns (stream ErpsControl);
   rpc ReconcileInstances(ReconcileRequest) returns (RegisterServerResponse);
+  rpc PublishMatch(PublishMatchRequest) returns (OperationResult);
+  rpc ReportMatch(MatchReport) returns (OperationResult);
 }
 service AdminService { rpc Snapshot(AdminSnapshotRequest) returns (AdminSnapshot); }

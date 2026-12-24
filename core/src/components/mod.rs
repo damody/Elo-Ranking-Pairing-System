@@ -79,6 +79,15 @@ pub struct TicketMode(pub QueueMode);
 #[derive(Clone, Debug, Component, Default)]
 #[storage(DenseVecStorage)]
 pub struct TicketRegions(pub Vec<String>);
+/// Members and ratings as they were when the party queued.
+#[derive(Clone, Debug, Component)]
+#[storage(DenseVecStorage)]
+pub struct TicketRoster {
+    pub members: Vec<PlayerId>,
+    pub ratings: Vec<i32>,
+    pub effective_rating: i32,
+    pub revision: u64,
+}
 #[derive(Clone, Copy, Debug, Component)]
 #[storage(DenseVecStorage)]
 pub struct EnqueuedAt(pub u64);

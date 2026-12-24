@@ -30,6 +30,8 @@ ERPS_API int32_t erps_client_leave_party(ErpsClient *client,const char *party_id
 ERPS_API int32_t erps_client_kick_member(ErpsClient *client,const char *party_id,uint64_t revision,const char *player_id);
 ERPS_API int32_t erps_client_rename_party(ErpsClient *client,const char *party_id,uint64_t revision,const char *utf8_name);
 ERPS_API int32_t erps_client_enqueue(ErpsClient *client,const char *party_id,uint64_t revision,uint32_t mode,const char *region);
+/* allow_bots 0: only play with people, however long the search takes. */
+ERPS_API int32_t erps_client_enqueue_with(ErpsClient *client,const char *party_id,uint64_t revision,uint32_t mode,const char *region,uint32_t allow_bots);
 ERPS_API int32_t erps_client_cancel_queue(ErpsClient *client,const char *party_id,uint64_t revision);
 /* Enqueues an ERPS_EVENT_STATE snapshot for the poll consumer. */
 ERPS_API int32_t erps_client_get_state(ErpsClient *client);
@@ -38,6 +40,7 @@ ERPS_API int32_t erps_client_reject(ErpsClient *client,const char *proposal_id);
 /* poll is bound to the first calling thread; another thread receives ERPS_THREAD_MISUSE. */
 ERPS_API int32_t erps_client_poll(ErpsClient *client,ErpsEvent **out_event);
 /* Pointer remains valid until the next failing operation on this client. */
+/* The text stays valid until the next erps_client_last_error call on the same client. */
 ERPS_API const char *erps_client_last_error(const ErpsClient *client);
 ERPS_API uint32_t erps_event_kind(const ErpsEvent *event);
 /* Unix epoch milliseconds; nonzero only for ERPS_EVENT_PROPOSAL. */
@@ -74,6 +77,9 @@ ERPS_API const char *erps_event_allowed_region(const ErpsEvent *event,size_t reg
 ERPS_API size_t erps_event_team_count(const ErpsEvent *event);
 ERPS_API size_t erps_event_team_player_count(const ErpsEvent *event,size_t team_index);
 ERPS_API const char *erps_event_team_player_id(const ErpsEvent *event,size_t team_index,size_t player_index);
+/* Computer players fill the seats of a team; level is 1 (weakest) or more, 0 for an invalid index. */
+ERPS_API size_t erps_event_team_bot_count(const ErpsEvent *event,size_t team_index);
+ERPS_API uint32_t erps_event_team_bot_level(const ErpsEvent *event,size_t team_index,size_t bot_index);
 ERPS_API void erps_event_release(ErpsEvent *event);
 #ifdef __cplusplus
 }

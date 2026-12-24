@@ -1,7 +1,9 @@
-//! Read-only sharded candidate generation and deterministic commit.
+//! Read-only candidate generation and deterministic commit.
+pub mod bot_fill;
 pub mod bucket;
 pub mod claim;
 pub mod dispatcher;
+pub mod engine;
 pub mod five_v_five;
 pub mod free_for_all;
 pub mod one_v_one;
@@ -14,6 +16,23 @@ use crate::{
 
 pub const FIVE_V_FIVE_MIRROR_SECONDS: u64 = 60;
 pub const FIVE_V_FIVE_PARTY_BONUSES: [i32; 4] = [5, 10, 20, 30];
+
+/// Waiting-time rules for 5v5 teams whose party sizes differ.
+#[derive(Clone, Copy, Debug)]
+pub struct MatchPolicy {
+    /// Before anyone has waited this long, both teams need the same party sizes.
+    pub mirror_seconds: u64,
+    /// After this wait the team with fewer premades no longer needs a higher raw rating.
+    pub relax_seconds: Option<u64>,
+}
+impl Default for MatchPolicy {
+    fn default() -> Self {
+        Self {
+            mirror_seconds: FIVE_V_FIVE_MIRROR_SECONDS,
+            relax_seconds: None,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartyTicket {
     pub id: TicketId,

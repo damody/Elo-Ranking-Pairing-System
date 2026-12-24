@@ -1,0 +1,557 @@
+//! The matching round used by the authority.
+//!
+//! Tickets are served oldest first. For the ticket being served (the anchor) the round looks
+//! for the narrowest rating window around it that holds a full match. Every member must accept
+//! the window's width, so the search goes through the distinct accepted widths from narrow to
+//! wide and, per width, only needs the few nearest tickets of each party size: a farther one
+//! can always be swapped for a nearer unused one of the same size. That keeps the cost per
+//! ticket independent of the queue length and never misses a legal same-shape match.
+use super::{
+    five_v_five, five_v_five_party_bonus, free_for_all, Candidate, MatchPolicy, PartyTicket,
+};
+use crate::components::QueueMode;
+
+type Sizes = [u8; 5];
+
+/// The ways to split five players into parties, as counts per party size.
+const TEAM_SHAPES: [Sizes; 7] = [
+    [0, 0, 0, 0, 1],
+    [1, 0, 0, 1, 0],
+    [0, 1, 1, 0, 0],
+    [2, 0, 1, 0, 0],
+    [1, 2, 0, 0, 0],
+    [3, 1, 0, 0, 0],
+    [5, 0, 0, 0, 0],
+];
+/// Pairings tried for one anchor when the two teams have different party sizes.
+const UNEVEN_BUDGET: usize = 4096;
+/// Extra neighbours per size and side to consider for such pairings.
+const UNEVEN_EXTRA: usize = 8;
+
+/// Party sizes of one mode's full matches.
+fn match_shapes(mode: QueueMode) -> Vec<Sizes> {
+    match mode {
+        QueueMode::OneVsOne => vec![[2, 0, 0, 0, 0]],
+        QueueMode::FiveVsFive => TEAM_SHAPES.iter().map(|s| s.map(|n| n * 2)).collect(),
+        QueueMode::FreeForAll => {
+            let mut shapes = Vec::new();
+            for fours in 0..=2u8 {
+                for threes in 0..=(8 - fours * 4) / 3 {
+                    for twos in 0..=(8 - fours * 4 - threes * 3) / 2 {
+                        let ones = 8 - fours * 4 - threes * 3 - twos * 2;
+                        shapes.push([ones, twos, threes, fours, 0]);
+                    }
+                }
+            }
+            shapes
+        }
+    }
+}
+
+/// Tickets of one party size by rating; taken ones are skipped in near-constant time.
+struct SizeClass {
+    /// `(rating, ticket index)`, ascending; equal ratings keep the older ticket first.
+    items: Vec<(i32, usize)>,
+    /// Union-find: nearest free position at or after this one (`items.len()` = none).
+    after: Vec<usize>,
+    /// Union-find: one past the nearest free position before this one (0 = none).
+    before: Vec<usize>,
+}
+fn find(links: &mut [usize], mut at: usize) -> usize {
+    while links[at] != at {
+        links[at] = links[links[at]];
+        at = links[at];
+    }
+    at
+}
+impl SizeClass {
+    fn new(mut items: Vec<(i32, usize)>, tickets: &[PartyTicket]) -> Self {
+        items.sort_by_key(|(rating, index)| {
+            (*rating, tickets[*index].enqueued_at, tickets[*index].id)
+        });
+        let links: Vec<usize> = (0..=items.len()).collect();
+        Self {
+            items,
+            after: links.clone(),
+            before: links,
+        }
+    }
+    fn take(&mut self, position: usize) {
+        self.after[position] = position + 1;
+        self.before[position + 1] = position;
+    }
+    /// Adds the `need` free tickets nearest to `rating` on each side that accept `width`.
+    fn nearest(
+        &mut self,
+        tickets: &[PartyTicket],
+        anchor: usize,
+        width: i32,
+        need: usize,
+        out: &mut Vec<usize>,
+    ) {
+        let rating = tickets[anchor].effective_rating;
+        let start = self.items.partition_point(|(value, _)| *value < rating);
+        let usable = |index: usize| index != anchor && tickets[index].search_delta >= width;
+        let mut found = 0;
+        let mut at = find(&mut self.after, start);
+        while found < need && at < self.items.len() {
+            let (value, index) = self.items[at];
+            if i64::from(value) - i64::from(rating) > i64::from(width) {
+                break;
+            }
+            if usable(index) {
+                out.push(index);
+                found += 1;
+            }
+            at = find(&mut self.after, at + 1);
+        }
+        found = 0;
+        let mut end = find(&mut self.before, start);
+        while found < need && end > 0 {
+            let (value, index) = self.items[end - 1];
+            if i64::from(rating) - i64::from(value) > i64::from(width) {
+                break;
+            }
+            if usable(index) {
+                out.push(index);
+                found += 1;
+            }
+            end = find(&mut self.before, end - 1);
+        }
+    }
+}
+
+struct Round<'a> {
+    tickets: &'a [PartyTicket],
+    mode: QueueMode,
+    policy: MatchPolicy,
+    shapes: Vec<Sizes>,
+    /// Most tickets of each size any match can use.
+    needs: [usize; 5],
+    classes: [SizeClass; 5],
+    /// Position of each ticket inside its size class.
+    positions: Vec<usize>,
+    taken: Vec<bool>,
+    widths: Vec<i32>,
+}
+
+/// Up to `limit` disjoint matches among `tickets`, which all queue for the same mode and
+/// region. The result does not depend on the order of `tickets`.
+pub fn round(
+    tickets: &[PartyTicket],
+    mode: QueueMode,
+    policy: MatchPolicy,
+    limit: usize,
+) -> Vec<Candidate> {
+    let mut order: Vec<usize> = (0..tickets.len())
+        .filter(|index| (1..=5).contains(&tickets[*index].members.len()))
+        .collect();
+    let players: usize = order.iter().map(|i| tickets[*i].members.len()).sum();
+    let shapes = match_shapes(mode);
+    let full: usize = (1..=5).map(|n| n * usize::from(shapes[0][n - 1])).sum();
+    if players < full || limit == 0 {
+        return Vec::new();
+    }
+    let mut round = Round::new(tickets, mode, policy, shapes, &order);
+    order.sort_unstable_by_key(|index| (tickets[*index].enqueued_at, tickets[*index].id));
+    let mut out = Vec::new();
+    for anchor in order {
+        if round.taken[anchor] {
+            continue;
+        }
+        let Some((group, candidate)) = round.serve(anchor) else {
+            continue;
+        };
+        for index in group {
+            round.take(index);
+        }
+        out.push(candidate);
+        if out.len() == limit {
+            break;
+        }
+    }
+    out
+}
+
+impl<'a> Round<'a> {
+    fn new(
+        tickets: &'a [PartyTicket],
+        mode: QueueMode,
+        policy: MatchPolicy,
+        shapes: Vec<Sizes>,
+        usable: &[usize],
+    ) -> Self {
+        let classes = [1, 2, 3, 4, 5].map(|size| {
+            let items = usable
+                .iter()
+                .filter(|index| tickets[**index].members.len() == size)
+                .map(|index| (tickets[*index].effective_rating, *index))
+                .collect();
+            SizeClass::new(items, tickets)
+        });
+        let mut positions = vec![0; tickets.len()];
+        for class in &classes {
+            for (position, (_, index)) in class.items.iter().enumerate() {
+                positions[*index] = position;
+            }
+        }
+        let mut widths: Vec<i32> = usable.iter().map(|i| tickets[*i].search_delta).collect();
+        widths.sort_unstable();
+        widths.dedup();
+        Self {
+            needs: std::array::from_fn(|size| {
+                shapes
+                    .iter()
+                    .map(|s| usize::from(s[size]))
+                    .max()
+                    .unwrap_or(0)
+            }),
+            tickets,
+            mode,
+            policy,
+            shapes,
+            classes,
+            positions,
+            taken: vec![false; tickets.len()],
+            widths,
+        }
+    }
+    fn size(&self, index: usize) -> usize {
+        self.tickets[index].members.len() - 1
+    }
+    fn rating(&self, index: usize) -> i64 {
+        i64::from(self.tickets[index].effective_rating)
+    }
+    fn take(&mut self, index: usize) {
+        self.taken[index] = true;
+        let size = self.size(index);
+        self.classes[size].take(self.positions[index]);
+    }
+    /// The match for this anchor, if one exists right now.
+    fn serve(&mut self, anchor: usize) -> Option<(Vec<usize>, Candidate)> {
+        let accepted = self.tickets[anchor].search_delta;
+        let levels = self.widths.partition_point(|width| *width <= accepted);
+        for level in 0..levels {
+            let pool = self.pool(anchor, self.widths[level], 0);
+            if let Some(found) = self.even(anchor, &pool) {
+                return Some(found);
+            }
+        }
+        let waited = self.tickets[anchor].wait_seconds;
+        if self.mode == QueueMode::FiveVsFive && waited >= self.policy.mirror_seconds {
+            let mut budget = UNEVEN_BUDGET;
+            for level in 0..levels {
+                let width = self.widths[level];
+                let pool = self.pool(anchor, width, UNEVEN_EXTRA);
+                if let Some(found) = self.uneven(anchor, &pool, width, &mut budget) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    /// The anchor and its nearest usable neighbours at this width, by rating.
+    fn pool(&mut self, anchor: usize, width: i32, extra: usize) -> Vec<usize> {
+        let mut pool = vec![anchor];
+        for size in 0..5 {
+            let need = self.needs[size];
+            if need > 0 {
+                self.classes[size].nearest(self.tickets, anchor, width, need + extra, &mut pool);
+            }
+        }
+        pool.sort_unstable_by_key(|index| {
+            let ticket = &self.tickets[*index];
+            (ticket.effective_rating, ticket.enqueued_at, ticket.id)
+        });
+        pool
+    }
+    /// Narrowest window of `pool` around the anchor holding a match whose teams have equal
+    /// party sizes. The pool already respects the width in question.
+    fn even(&self, anchor: usize, pool: &[usize]) -> Option<(Vec<usize>, Candidate)> {
+        let middle = pool.iter().position(|index| *index == anchor)?;
+        let width = i64::from(pool.iter().map(|i| self.tickets[*i].search_delta).min()?);
+        let anchor_size = self.size(anchor);
+        let fits = |shape: &Sizes, counts: &Sizes| {
+            shape[anchor_size] > 0 && shape.iter().zip(counts).all(|(need, have)| need <= have)
+        };
+        let mut best: Option<(i64, usize, usize)> = None;
+        let mut below = [0u8; 5];
+        for low in (0..=middle).rev() {
+            below[self.size(pool[low])] += 1;
+            let floor = self.rating(pool[low]);
+            let limit = best.map_or(width + 1, |(spread, _, _)| spread);
+            let mut counts = below;
+            for high in middle..pool.len() {
+                if high > middle {
+                    counts[self.size(pool[high])] += 1;
+                }
+                let spread = self.rating(pool[high]) - floor;
+                if spread >= limit {
+                    break;
+                }
+                if self.shapes.iter().any(|shape| fits(shape, &counts)) {
+                    best = Some((spread, low, high));
+                    break;
+                }
+            }
+        }
+        let (_, low, high) = best?;
+        let window = &pool[low..=high];
+        let mut counts = [0u8; 5];
+        for index in window {
+            counts[self.size(*index)] += 1;
+        }
+        self.shapes
+            .iter()
+            .filter(|shape| fits(shape, &counts))
+            .filter_map(|shape| {
+                let group = self.oldest(anchor, window, shape);
+                let candidate = self.candidate(&group, shape)?;
+                Some((group, candidate))
+            })
+            .min_by_key(|(_, candidate)| candidate.quality_key)
+    }
+    /// `shape` filled from `window` with the anchor and otherwise the longest waiting.
+    fn oldest(&self, anchor: usize, window: &[usize], shape: &Sizes) -> Vec<usize> {
+        let mut waiting: Vec<usize> = window.to_vec();
+        waiting.sort_unstable_by_key(|index| {
+            let ticket = &self.tickets[*index];
+            (*index != anchor, ticket.enqueued_at, ticket.id)
+        });
+        let mut left = *shape;
+        waiting.retain(|index| {
+            let free = &mut left[self.size(*index)];
+            let chosen = *free > 0;
+            *free -= u8::from(chosen);
+            chosen
+        });
+        waiting
+    }
+    fn candidate(&self, group: &[usize], shape: &Sizes) -> Option<Candidate> {
+        match self.mode {
+            QueueMode::OneVsOne => {
+                let (a, b) = (&self.tickets[group[0]], &self.tickets[group[1]]);
+                Some(Candidate {
+                    tickets: vec![a.id, b.id],
+                    teams: vec![a.members.clone(), b.members.clone()],
+                    oldest_enqueued_at: a.enqueued_at.min(b.enqueued_at),
+                    quality_key: ((a.effective_rating - b.effective_rating).abs(), 0, 0),
+                    owner_shard: 0,
+                })
+            }
+            QueueMode::FreeForAll => free_for_all::candidate(group, self.tickets),
+            QueueMode::FiveVsFive => {
+                let (a, b) = self.fairest_split(group, &shape.map(|n| n / 2));
+                five_v_five::candidate(&a, &b, self.tickets, &self.policy)
+            }
+        }
+    }
+    /// Splits a group into two teams of the given party sizes with the closest totals.
+    /// At most 126 splits exist (ten solo players).
+    fn fairest_split(&self, group: &[usize], team: &Sizes) -> (Vec<usize>, Vec<usize>) {
+        let weight = |i: usize| self.rating(i) * self.tickets[i].members.len() as i64;
+        let total: i64 = group.iter().map(|i| weight(*i)).sum();
+        let weights: Vec<(usize, i64)> =
+            group.iter().map(|i| (self.size(*i), weight(*i))).collect();
+        let mut best = (i64::MAX, 0u16);
+        // The first ticket always goes to the first team; swapping teams changes nothing.
+        'subsets: for chosen in (1u16..1 << group.len()).step_by(2) {
+            if chosen.count_ones() as usize * 2 != group.len() {
+                continue;
+            }
+            let mut left = *team;
+            let mut sum = 0;
+            for (bit, (size, weight)) in weights.iter().enumerate() {
+                if chosen >> bit & 1 == 1 {
+                    if left[*size] == 0 {
+                        continue 'subsets;
+                    }
+                    left[*size] -= 1;
+                    sum += weight;
+                }
+            }
+            best = best.min(((2 * sum - total).abs(), chosen));
+        }
+        let mut teams = (Vec::new(), Vec::new());
+        for (bit, index) in group.iter().enumerate() {
+            if best.1 >> bit & 1 == 1 {
+                teams.0.push(*index);
+            } else {
+                teams.1.push(*index);
+            }
+        }
+        teams
+    }
+    /// The most balanced match around the anchor whose teams differ in party sizes.
+    fn uneven(
+        &self,
+        anchor: usize,
+        pool: &[usize],
+        width: i32,
+        budget: &mut usize,
+    ) -> Option<(Vec<usize>, Candidate)> {
+        let middle = pool.iter().position(|index| *index == anchor)?;
+        let waited = self.tickets[anchor].wait_seconds;
+        let relaxed = self
+            .policy
+            .relax_seconds
+            .is_some_and(|after| waited >= after);
+        let mut search = Uneven {
+            round: self,
+            relaxed,
+            best: None,
+            teams: [Vec::new(), Vec::new()],
+        };
+        let mut last_high = usize::MAX;
+        for low in 0..=middle {
+            let reach = self.rating(pool[low]) + i64::from(width);
+            if reach < self.rating(anchor) {
+                continue;
+            }
+            let high = pool.partition_point(|index| self.rating(*index) <= reach);
+            if high == last_high {
+                continue; // a subset of the previous window
+            }
+            last_high = high;
+            let mut by_size: [Vec<usize>; 5] = Default::default();
+            for index in &pool[low..high] {
+                by_size[self.size(*index)].push(*index);
+            }
+            for list in &mut by_size {
+                list.sort_unstable_by_key(|index| {
+                    let ticket = &self.tickets[*index];
+                    let distance = (self.rating(*index) - self.rating(anchor)).abs();
+                    (*index != anchor, distance, ticket.enqueued_at, ticket.id)
+                });
+            }
+            for (at, first) in TEAM_SHAPES.iter().enumerate() {
+                for second in &TEAM_SHAPES[at + 1..] {
+                    let need: Sizes = std::array::from_fn(|size| first[size] + second[size]);
+                    let enough = by_size
+                        .iter()
+                        .zip(need)
+                        .all(|(list, need)| list.len() >= usize::from(need));
+                    if need[self.size(anchor)] == 0 || !enough {
+                        continue;
+                    }
+                    search.extremes(anchor, &by_size, [*first, *second]);
+                    let lists: [&[usize]; 5] = std::array::from_fn(|size| {
+                        let list = &by_size[size];
+                        &list[..list.len().min(usize::from(need[size]) + 2)]
+                    });
+                    search.fill(anchor, &lists, [*first, *second], 0, 0, budget);
+                }
+            }
+        }
+        let (_, [a, b]) = search.best?;
+        let candidate = five_v_five::candidate(&a, &b, self.tickets, &self.policy)?;
+        Some((a.into_iter().chain(b).collect(), candidate))
+    }
+}
+
+struct Uneven<'r, 'a> {
+    round: &'r Round<'a>,
+    relaxed: bool,
+    best: Option<(i64, [Vec<usize>; 2])>,
+    teams: [Vec<usize>; 2],
+}
+impl Uneven<'_, '_> {
+    /// Tries the lowest rated tickets for the team with more premades against the highest
+    /// rated for the other: if even that does not make up for the premades, nothing here does.
+    fn extremes(&mut self, anchor: usize, by_size: &[Vec<usize>; 5], shapes: [Sizes; 2]) {
+        let advantage = |shape: &Sizes| -> i32 {
+            (1..=5)
+                .map(|size| {
+                    five_v_five_party_bonus(size) * size as i32 * i32::from(shape[size - 1])
+                })
+                .sum()
+        };
+        let strong = usize::from(advantage(&shapes[1]) > advantage(&shapes[0]));
+        let anchor_size = self.round.size(anchor);
+        for home in 0..2 {
+            if shapes[home][anchor_size] == 0 {
+                continue;
+            }
+            self.teams = [Vec::new(), Vec::new()];
+            self.teams[home].push(anchor);
+            for (size, list) in by_size.iter().enumerate() {
+                let mut open = [usize::from(shapes[0][size]), usize::from(shapes[1][size])];
+                if size == anchor_size {
+                    open[home] -= 1;
+                }
+                let mut others: Vec<usize> =
+                    list.iter().copied().filter(|i| *i != anchor).collect();
+                others.sort_by_key(|index| self.round.rating(*index));
+                self.teams[strong].extend(&others[..open[strong]]);
+                self.teams[1 - strong].extend(&others[others.len() - open[1 - strong]..]);
+            }
+            self.score();
+        }
+        self.teams = [Vec::new(), Vec::new()];
+    }
+    /// Assigns the tickets of each size list to the first team, the second team or neither.
+    fn fill(
+        &mut self,
+        anchor: usize,
+        lists: &[&[usize]; 5],
+        open: [Sizes; 2],
+        size: usize,
+        at: usize,
+        budget: &mut usize,
+    ) {
+        if *budget == 0 {
+            return;
+        }
+        if size == 5 {
+            *budget -= 1;
+            self.score();
+            return;
+        }
+        let missing = usize::from(open[0][size] + open[1][size]);
+        if missing == 0 {
+            return self.fill(anchor, lists, open, size + 1, 0, budget);
+        }
+        if lists[size].len() - at < missing {
+            return;
+        }
+        let index = lists[size][at];
+        for team in 0..2 {
+            if open[team][size] > 0 {
+                let mut next = open;
+                next[team][size] -= 1;
+                self.teams[team].push(index);
+                self.fill(anchor, lists, next, size, at + 1, budget);
+                self.teams[team].pop();
+            }
+        }
+        if index != anchor {
+            self.fill(anchor, lists, open, size, at + 1, budget);
+        }
+    }
+    fn score(&mut self) {
+        let tickets = self.round.tickets;
+        let raw = |team: &[usize]| -> i64 {
+            team.iter()
+                .flat_map(|index| &tickets[*index].ratings)
+                .map(|rating| i64::from(*rating))
+                .sum()
+        };
+        let advantage = |team: &[usize]| -> i64 {
+            team.iter()
+                .map(|index| {
+                    let size = tickets[*index].members.len();
+                    i64::from(five_v_five_party_bonus(size)) * size as i64
+                })
+                .sum()
+        };
+        let raw = raw(&self.teams[0]) - raw(&self.teams[1]);
+        let advantage = advantage(&self.teams[0]) - advantage(&self.teams[1]);
+        let compensated = advantage == 0
+            || advantage > 0 && -raw >= advantage
+            || advantage < 0 && raw >= -advantage;
+        let gap = (raw + advantage).abs();
+        if (compensated || self.relaxed) && self.best.as_ref().is_none_or(|(best, _)| gap < *best) {
+            self.best = Some((gap, self.teams.clone()));
+        }
+    }
+}

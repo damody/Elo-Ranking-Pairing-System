@@ -14,6 +14,12 @@ impl Claims {
         self.active.extend(ids);
         true
     }
+    pub fn len(&self) -> usize {
+        self.active.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
     pub fn release(&mut self, ids: &[TicketId]) {
         for id in ids {
             self.active.remove(id);

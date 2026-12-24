@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::result_large_err)] // tonic::Status is intentionally the adapter error type.
 
+pub mod clock;
 pub mod command;
 pub mod components;
 pub mod config;
@@ -18,6 +19,8 @@ pub mod rating;
 pub mod resources;
 pub mod server;
 pub mod session;
+pub mod sha256;
+pub mod store;
 pub mod transport;
 pub mod world;
 

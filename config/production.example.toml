@@ -8,9 +8,10 @@ tls_private_key_path = "C:/secure/erps/server-key.pem"
 
 deterministic_seed = 1163022419
 command_queue_capacity = 65536
-event_queue_capacity = 1024
+event_queue_capacity = 64
 control_queue_capacity = 1024
-batch_window_ms = 3
+# Extra time to collect requests before handling them; 0 answers at once.
+batch_window_ms = 0
 ready_timeout_seconds = 15
 placement_timeout_seconds = 15
 disconnect_grace_seconds = 30
@@ -18,6 +19,12 @@ heartbeat_interval_seconds = 2
 unhealthy_after_missed = 3
 lost_after_seconds = 10
 graceful_shutdown_seconds = 10
+
+# Ratings, credit and running matches survive a restart in this file. Back it up.
+state_path = "C:/secure/erps/state.jsonl"
+# "device": the game client keeps a random secret and the player ID is derived from it.
+# Ignored when ERPS_AUTH_TOKEN_MAP is set.
+player_auth = "device"
 
 # These are trusted ceilings. A registering game server may report lower
 # capacity/max_instances, but cannot raise them or change the approved costs.
@@ -47,3 +54,10 @@ max_instances = 100
 "1v1" = 1
 "5v5" = 5
 "ffa8" = 4
+
+# Fill 5v5 matches with bots when people waited too long.
+[bot_fill]
+enabled = true
+after_seconds = 60
+join_after_seconds = 10
+level_ratings = [700, 850, 1000, 1150, 1300]

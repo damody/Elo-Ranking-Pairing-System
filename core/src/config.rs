@@ -1,3 +1,4 @@
+use crate::matching::bot_fill::BotFillPolicy;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
 use thiserror::Error;
@@ -37,6 +38,34 @@ pub struct ErpsConfig {
     pub tls_certificate_path: Option<String>,
     pub tls_private_key_path: Option<String>,
     pub server_classes: BTreeMap<String, ServerClassPolicy>,
+    /// Journal of ratings, credit and running matches. Without it a restart forgets them.
+    pub state_path: Option<String>,
+    /// How player tokens are checked when no token map is configured.
+    pub player_auth: PlayerAuth,
+    /// 5v5 parties waiting this long may meet uneven teams without a rating bonus; 0 = never.
+    pub five_v_five_relax_seconds: u64,
+    /// What one player's 5v5 rating is compared with: themselves or their team's average.
+    pub five_v_five_rating_basis: crate::rating::RatingBasis,
+    pub leave_credit_penalty: u8,
+    /// Share of a normal loss that teammates of a leaver take.
+    pub leaver_team_loss_scale: f64,
+    /// A match whose server stays lost this long ends without a result.
+    pub lost_match_seconds: u64,
+    /// A match without a result ends without one after this long.
+    pub maximum_match_seconds: u64,
+    /// Players without a connection or request for this long leave their party.
+    pub session_idle_seconds: u64,
+    pub bot_fill: BotFillPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerAuth {
+    /// Any text is a player. Loopback development only.
+    #[default]
+    Development,
+    /// The game client keeps a long random secret; the player ID is derived from it.
+    Device,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -51,9 +80,9 @@ impl Default for ErpsConfig {
         Self {
             deterministic_seed: 0x4552_5053,
             command_queue_capacity: 65_536,
-            event_queue_capacity: 1_024,
+            event_queue_capacity: 64,
             control_queue_capacity: 1_024,
-            batch_window_ms: 3,
+            batch_window_ms: 0,
             initial_elo_delta: 100,
             elo_step: 50,
             elo_step_seconds: 5,
@@ -81,6 +110,16 @@ impl Default for ErpsConfig {
             tls_certificate_path: None,
             tls_private_key_path: None,
             server_classes: BTreeMap::new(),
+            state_path: None,
+            player_auth: PlayerAuth::Development,
+            five_v_five_relax_seconds: 180,
+            five_v_five_rating_basis: Default::default(),
+            leave_credit_penalty: 10,
+            leaver_team_loss_scale: 0.5,
+            lost_match_seconds: 120,
+            maximum_match_seconds: 3 * 3600,
+            session_idle_seconds: 900,
+            bot_fill: BotFillPolicy::default(),
         }
     }
 }
@@ -101,6 +140,10 @@ pub enum ConfigError {
     InstanceLimit { class: String },
     #[error("server class {class} must have positive capacity and mode costs")]
     ServerCapacity { class: String },
+    #[error("{0} must be in 0..=1")]
+    Share(&'static str),
+    #[error("bot_fill needs level_ratings, and join_after_seconds <= after_seconds")]
+    BotFill,
     #[error("TLS certificate and private key must be configured together")]
     TlsPair,
 }
@@ -124,7 +167,9 @@ impl ErpsConfig {
             }
         }
         for (name, value) in [
-            ("batch_window_ms", self.batch_window_ms),
+            ("lost_match_seconds", self.lost_match_seconds),
+            ("maximum_match_seconds", self.maximum_match_seconds),
+            ("session_idle_seconds", self.session_idle_seconds),
             ("elo_step_seconds", self.elo_step_seconds),
             ("ready_timeout_seconds", self.ready_timeout_seconds),
             ("placement_timeout_seconds", self.placement_timeout_seconds),
@@ -162,8 +207,18 @@ impl ErpsConfig {
         if self.minimum_credit > 100
             || self.reject_credit_penalty > 100
             || self.timeout_credit_penalty > 100
+            || self.leave_credit_penalty > 100
         {
             return Err(ConfigError::CreditRange);
+        }
+        if !(0.0..=1.0).contains(&self.leaver_team_loss_scale) {
+            return Err(ConfigError::Share("leaver_team_loss_scale"));
+        }
+        if self.bot_fill.enabled
+            && (self.bot_fill.level_ratings.is_empty()
+                || self.bot_fill.join_after_seconds > self.bot_fill.after_seconds)
+        {
+            return Err(ConfigError::BotFill);
         }
         if self.tls_certificate_path.is_some() != self.tls_private_key_path.is_some() {
             return Err(ConfigError::TlsPair);

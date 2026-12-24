@@ -12,6 +12,19 @@ pub enum PlacementError {
     #[error("unknown server")]
     UnknownServer,
 }
+/// Instances that still occupy one of the server's places.
+pub fn active_instances(server: &crate::server::GameServer) -> usize {
+    server
+        .instances
+        .values()
+        .filter(|instance| {
+            !matches!(
+                instance.state,
+                InstanceState::Finished | InstanceState::ServerLost
+            )
+        })
+        .count()
+}
 pub fn feasible(registry: &Registry, mode: QueueMode, region: &str) -> bool {
     registry.servers.values().any(|s| {
         s.health == Health::Healthy

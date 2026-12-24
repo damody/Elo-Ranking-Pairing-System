@@ -1,0 +1,685 @@
+//! ERPS as its users see it: real sockets, the public client and host SDKs, many players at
+//! once, restarts, and wrong or repeated requests.
+use erps::{matching::bot_fill::BotFillPolicy, ErpsConfig};
+use erps_client::{
+    host::{Host, HostEvent, HostOptions, Launch, Outcome},
+    Client, ConnectOptions, Error, Event, QueueMode,
+};
+use erps_proto::v1::{self as pb, matchmaking_service_client::MatchmakingServiceClient};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{sync::oneshot, time::timeout};
+use tokio_stream::StreamExt;
+use tonic::Code;
+
+const LONG: Duration = Duration::from_secs(20);
+
+/// Runs in a runtime of its own, so stopping it ends every connection like a real exit.
+struct Server {
+    addr: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    done: Option<oneshot::Receiver<()>>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+impl Server {
+    async fn start(config: ErpsConfig) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        Self::start_at(addr, config).await
+    }
+    async fn start_at(addr: SocketAddr, config: ErpsConfig) -> Self {
+        let config = ErpsConfig {
+            allow_development_plaintext: true,
+            graceful_shutdown_seconds: 1,
+            ..config
+        };
+        let (stop, stopped) = oneshot::channel::<()>();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (finished, done) = oneshot::channel();
+        runtime.spawn(async move {
+            // Open streams outlive the grace period in some tests; that is not an error here.
+            let _ = erps::grpc::serve(addr, config, async {
+                let _ = stopped.await;
+            })
+            .await;
+            let _ = finished.send(());
+        });
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Self {
+            addr,
+            stop: Some(stop),
+            done: Some(done),
+            runtime: Some(runtime),
+        }
+    }
+    fn options(&self, token: impl Into<String>) -> ConnectOptions {
+        ConnectOptions::plaintext_loopback(format!("http://{}", self.addr), token)
+    }
+    async fn stop(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        timeout(LONG, self.done.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    async fn host(&self, matches: u32) -> (Host, tokio::sync::mpsc::Receiver<HostEvent>) {
+        let mut options = HostOptions::five_v_five(
+            self.options("host-secret"),
+            uuid::Uuid::from_u128(7).to_string(),
+            "tw",
+            "127.0.0.1:7000",
+            matches,
+        );
+        options.mode_costs.push((QueueMode::OneVsOne, 1));
+        options.heartbeat = Duration::from_millis(100);
+        Host::connect(options).await.unwrap()
+    }
+}
+async fn queued(
+    server: &Server,
+    name: &str,
+    mode: QueueMode,
+) -> (Client, erps_client::EventStream) {
+    let mut client = Client::connect(server.options(name)).await.unwrap();
+    let events = client.events().await.unwrap();
+    let party = client.create_party("Solo").await.unwrap();
+    client
+        .enqueue(party.entity_id, party.revision, mode, ["tw".to_owned()])
+        .await
+        .unwrap();
+    (client, events)
+}
+fn tokens(launch: &Launch) -> Vec<(String, String)> {
+    let players = launch.teams.iter().flat_map(|team| &team.players);
+    players
+        .map(|p| (p.id.clone(), format!("for-{}", p.id)))
+        .collect()
+}
+async fn next_launch(events: &mut tokio::sync::mpsc::Receiver<HostEvent>) -> Launch {
+    loop {
+        match timeout(LONG, events.recv()).await.unwrap().unwrap() {
+            HostEvent::Launch(launch) => return launch,
+            HostEvent::Cancel { .. } => {}
+            HostEvent::Refused(error) => panic!("host refused: {error}"),
+        }
+    }
+}
+/// Accepts whatever is proposed until the player can join a match.
+async fn into_match(
+    client: &mut Client,
+    events: &mut erps_client::EventStream,
+) -> erps_client::Match {
+    timeout(LONG, async {
+        loop {
+            match events.next().await.unwrap() {
+                Ok(Event::Proposal { proposal_id, .. }) => {
+                    let _ = client.accept_match(proposal_id).await;
+                }
+                Ok(Event::Matched {
+                    match_id,
+                    mode,
+                    teams,
+                    bots,
+                    endpoint,
+                    connection_token,
+                }) => {
+                    return erps_client::Match {
+                        match_id,
+                        mode,
+                        teams,
+                        bots,
+                        endpoint,
+                        connection_token,
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("no match")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_players_play_and_are_rated() {
+    let server = Server::start(ErpsConfig::default()).await;
+    let (host, mut launches) = server.host(4).await;
+    let mut players = Vec::new();
+    for number in 0..10 {
+        players.push(queued(&server, &format!("p{number}"), QueueMode::FiveVsFive).await);
+    }
+    let joining = players
+        .into_iter()
+        .map(|(mut client, mut events)| {
+            tokio::spawn(async move {
+                let found = into_match(&mut client, &mut events).await;
+                (client, events, found)
+            })
+        })
+        .collect::<Vec<_>>();
+    let launch = next_launch(&mut launches).await;
+    assert_eq!(launch.mode, QueueMode::FiveVsFive);
+    assert!(launch
+        .teams
+        .iter()
+        .all(|t| t.players.len() == 5 && t.bots.is_empty()));
+    assert!(launch.teams[0]
+        .players
+        .iter()
+        .all(|p| p.rating_five_v_five == 1000));
+    host.publish(&launch.match_id, "127.0.0.1:7001", tokens(&launch))
+        .await
+        .unwrap();
+    let mut clients = Vec::new();
+    for task in joining {
+        let (client, events, found) = task.await.unwrap();
+        let id = client.player_id().unwrap().to_owned();
+        assert_eq!(found.match_id, launch.match_id);
+        assert_eq!(found.endpoint, "127.0.0.1:7001");
+        assert_eq!(found.connection_token, format!("for-{id}"));
+        assert!(
+            !format!("{found:?}").contains("for-"),
+            "tokens must not be logged"
+        );
+        clients.push((client, events));
+    }
+    // A player whose game crashed learns how to get back.
+    let mut again = Client::connect(server.options("p3")).await.unwrap();
+    let state = again.get_state().await.unwrap();
+    assert_eq!(state.current_match.unwrap().endpoint, "127.0.0.1:7001");
+
+    let leaver = launch.teams[1].players[0].id.clone();
+    host.report(&launch.match_id, Outcome::Won(0), [leaver.clone()])
+        .await
+        .unwrap();
+    host.report(&launch.match_id, Outcome::Won(1), [])
+        .await
+        .expect("a repeated report is accepted and ignored");
+    let winners: BTreeSet<_> = launch.teams[0]
+        .players
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    for (client, _) in &mut clients {
+        let state = client.get_state().await.unwrap();
+        let profile = state.profile.unwrap();
+        let expected = match () {
+            _ if winners.contains(&profile.id) => (1020, 100),
+            _ if profile.id == leaver => (980, 90),
+            _ => (990, 100),
+        };
+        assert_eq!((profile.rating_five_v_five, profile.credit), expected);
+        assert!(state.current_match.is_none());
+        assert_eq!(state.party.unwrap().state, "Idle");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_player_gets_a_match_with_bots() {
+    let server = Server::start(ErpsConfig {
+        bot_fill: BotFillPolicy {
+            enabled: true,
+            after_seconds: 1,
+            join_after_seconds: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let (host, mut launches) = server.host(1).await;
+    let (mut client, mut events) = queued(&server, "alone", QueueMode::FiveVsFive).await;
+    let joined = tokio::spawn(async move { into_match(&mut client, &mut events).await });
+    let launch = next_launch(&mut launches).await;
+    let bots: Vec<_> = launch.teams.iter().map(|team| team.bots.len()).collect();
+    assert_eq!(bots, [4, 5]);
+    host.publish(&launch.match_id, "game", tokens(&launch))
+        .await
+        .unwrap();
+    let found = joined.await.unwrap();
+    assert_eq!(found.bots.iter().map(Vec::len).collect::<Vec<_>>(), [4, 5]);
+    assert_eq!(found.bots[1][0].level, 3);
+}
+
+/// ERPS stops in the middle of a match and starts again from its state file. The players keep
+/// their match, the host delivers the result by itself, and the new ratings survive too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_in_the_middle_of_a_match_loses_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let config = |path: &Path| ErpsConfig {
+        state_path: Some(path.display().to_string()),
+        ..Default::default()
+    };
+    let path = folder.path().join("state.jsonl");
+    let server = Server::start(config(&path)).await;
+    let addr = server.addr;
+    let (host, mut launches) = server.host(2).await;
+    let mut joining = Vec::new();
+    for name in ["left", "right"] {
+        let (mut client, mut events) = queued(&server, name, QueueMode::OneVsOne).await;
+        joining.push(tokio::spawn(async move {
+            into_match(&mut client, &mut events).await;
+            (client, events)
+        }));
+    }
+    let launch = next_launch(&mut launches).await;
+    host.publish(&launch.match_id, "game", tokens(&launch))
+        .await
+        .unwrap();
+    let mut clients = Vec::new();
+    for task in joining {
+        clients.push(task.await.unwrap());
+    }
+    server.stop().await;
+
+    // The match ends while ERPS is away.
+    let reporting = {
+        let (host, id) = (host.clone(), launch.match_id.clone());
+        tokio::spawn(async move { host.report(&id, Outcome::Won(0), []).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let server = Server::start_at(addr, config(&path)).await;
+    timeout(LONG, reporting).await.unwrap().unwrap().unwrap();
+    // The old clients reconnect by themselves, commands included.
+    for (client, _) in &mut clients {
+        let state = timeout(LONG, async {
+            loop {
+                match client.get_state().await {
+                    Ok(state) => return state,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        })
+        .await
+        .expect("a client stays locked out after the restart");
+        assert!(state.current_match.is_none());
+    }
+    server.stop().await;
+    let server = Server::start_at(addr, config(&path)).await;
+    let mut ratings = Vec::new();
+    for name in ["left", "right"] {
+        let mut client = Client::connect(server.options(name)).await.unwrap();
+        let profile = client.get_state().await.unwrap().profile.unwrap();
+        ratings.push(profile.rating_one_v_one);
+    }
+    ratings.sort();
+    assert_eq!(ratings, [980, 1020]);
+}
+
+/// Players hammer the service from many connections while hosts run the matches. Nobody may
+/// ever sit in two matches, everybody gets answers, and nothing deadlocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn many_players_at_once_never_meet_twice() {
+    const PLAYERS: usize = 60;
+    const GAMES: usize = 25;
+    let server = Arc::new(Server::start(ErpsConfig::default()).await);
+    let (host, mut launches) = server.host(50).await;
+    let started = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let playing = Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
+    let games = {
+        let (playing, started, finished) = (playing.clone(), started.clone(), finished.clone());
+        tokio::spawn(async move {
+            loop {
+                let launch = match launches.recv().await {
+                    Some(HostEvent::Launch(launch)) => launch,
+                    Some(HostEvent::Cancel { .. }) => continue,
+                    _ => return,
+                };
+                let ids: Vec<_> = tokens(&launch).into_iter().map(|(id, _)| id).collect();
+                assert_eq!(ids.len(), 10);
+                for id in &ids {
+                    let before = playing
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), launch.match_id.clone());
+                    assert_eq!(before, None, "a player is in two matches");
+                }
+                started.fetch_add(1, Ordering::Relaxed);
+                let (host, playing, finished) = (host.clone(), playing.clone(), finished.clone());
+                tokio::spawn(async move {
+                    host.publish(&launch.match_id, "game", tokens(&launch))
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    for id in &ids {
+                        playing.lock().unwrap().remove(id);
+                    }
+                    host.report(&launch.match_id, Outcome::Won(0), [])
+                        .await
+                        .unwrap();
+                    finished.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+        })
+    };
+    let mut players = Vec::new();
+    for number in 0..PLAYERS {
+        let (server, finished) = (server.clone(), finished.clone());
+        players.push(tokio::spawn(async move {
+            let mut client = Client::connect(server.options(format!("busy{number}")))
+                .await
+                .unwrap();
+            let mut events = client.events().await.unwrap();
+            client.create_party("Busy").await.unwrap();
+            let mut step = number;
+            while finished.load(Ordering::Relaxed) < GAMES {
+                step += 1;
+                let state = client.get_state().await.unwrap();
+                if let Some(proposal) = state.proposal_id {
+                    let _ = client.accept_match(proposal).await;
+                } else if state.match_id.is_none() {
+                    let party = state.party.unwrap();
+                    if party.state == "Queued" && step % 7 == 0 {
+                        let _ = client.cancel_queue(party.id, party.revision).await;
+                    } else if party.state != "Queued" {
+                        let _ = client
+                            .enqueue(
+                                party.id,
+                                party.revision,
+                                QueueMode::FiveVsFive,
+                                ["tw".to_owned()],
+                            )
+                            .await;
+                    }
+                }
+                let _ = timeout(Duration::from_millis(20), events.next()).await;
+            }
+        }));
+    }
+    for task in players {
+        timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the service stopped answering")
+            .unwrap();
+    }
+    assert!(started.load(Ordering::Relaxed) >= GAMES);
+    assert!(!games.is_finished(), "a match broke a rule");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_and_repeated_requests_are_answered_without_side_effects() {
+    let server = Server::start(ErpsConfig::default()).await;
+    let url = format!("http://{}", server.addr);
+    let mut rpc = MatchmakingServiceClient::connect(url).await.unwrap();
+    let api = || {
+        Some(pb::ApiVersion {
+            major: 1,
+            ..Default::default()
+        })
+    };
+    let mut sessions = Vec::new();
+    for name in ["a", "b", "c"] {
+        let request = pb::ConnectRequest {
+            api: api(),
+            auth_token: name.into(),
+        };
+        sessions.push(rpc.open_session(request).await.unwrap().into_inner());
+    }
+    let meta = |who: usize, request: &str| {
+        Some(pb::MutationMeta {
+            api: api(),
+            request_id: request.into(),
+            session_token: sessions[who].session_token.clone(),
+        })
+    };
+    let create = |who, request: &str| pb::CreatePartyRequest {
+        meta: meta(who, request),
+        name: "Team".into(),
+    };
+    let first = rpc
+        .create_party(create(0, "r1"))
+        .await
+        .unwrap()
+        .into_inner();
+    let repeat = rpc
+        .create_party(create(0, "r1"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first, repeat, "the same request gives the same answer");
+    let second = rpc.create_party(create(0, "r2")).await.unwrap_err();
+    assert_eq!(second.code(), Code::AlreadyExists);
+    let other = rpc
+        .create_party(create(1, "r1"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(
+        first.entity_id, other.entity_id,
+        "request IDs belong to one player"
+    );
+
+    // A leader cannot remove somebody from another party, nor leave for them.
+    let kick = pb::MemberRequest {
+        meta: meta(0, "kick"),
+        party_id: first.entity_id.clone(),
+        revision: first.revision,
+        player_id: sessions[1].player_id.clone(),
+    };
+    assert_eq!(
+        rpc.kick_member(kick).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    let leave = pb::PartyRequest {
+        meta: meta(2, "leave"),
+        party_id: first.entity_id.clone(),
+        revision: first.revision,
+    };
+    assert_eq!(
+        rpc.leave_party(leave).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    let state = |who: usize| pb::StateRequest {
+        session_token: sessions[who].session_token.clone(),
+        api: api(),
+    };
+    let party = rpc
+        .get_state(state(1))
+        .await
+        .unwrap()
+        .into_inner()
+        .party
+        .unwrap();
+    assert_eq!(party.party_id, other.entity_id);
+
+    let enqueue = |request: &str, regions: &[&str], mode: i32| pb::EnqueueRequest {
+        meta: meta(0, request),
+        party_id: first.entity_id.clone(),
+        revision: first.revision,
+        mode,
+        allowed_regions: regions.iter().map(ToString::to_string).collect(),
+        no_bots: false,
+    };
+    for (request, regions, mode) in [
+        ("e1", vec![], 2),
+        ("e2", vec![" "], 2),
+        ("e3", vec!["tw"], 0),
+    ] {
+        let error = rpc
+            .enqueue(enqueue(request, &regions, mode))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument, "{request}");
+    }
+    let cancel = |request: &str, revision| pb::PartyRequest {
+        meta: meta(0, request),
+        party_id: first.entity_id.clone(),
+        revision,
+    };
+    let early = rpc
+        .cancel_queue(cancel("c1", first.revision))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        early.code(),
+        Code::FailedPrecondition,
+        "nothing to cancel yet"
+    );
+    let ticket = rpc
+        .enqueue(enqueue("e4", &["tw", "tw"], 2))
+        .await
+        .unwrap()
+        .into_inner();
+    let same = rpc
+        .enqueue(enqueue("e4", &["tw"], 2))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ticket, same);
+    let stale = rpc
+        .cancel_queue(cancel("c2", first.revision))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), Code::Aborted);
+    rpc.cancel_queue(cancel("c3", ticket.revision))
+        .await
+        .unwrap();
+
+    // Invites: too many players, reuse, nonsense.
+    let revision = ticket.revision + 1;
+    let invite = pb::InviteRequest {
+        meta: meta(0, "i1"),
+        party_id: first.entity_id.clone(),
+        revision,
+        ttl_seconds: 60,
+        uses: 1,
+    };
+    let token = rpc.create_invite(invite).await.unwrap().into_inner().token;
+    let join = |who, request: &str, token: &str| pb::JoinPartyRequest {
+        meta: meta(who, request),
+        invite_token: token.into(),
+    };
+    let member = rpc.join_party(join(1, "j1", &token)).await.unwrap_err();
+    assert_eq!(
+        member.code(),
+        Code::AlreadyExists,
+        "already in another party"
+    );
+    rpc.join_party(join(2, "j2", &token))
+        .await
+        .expect("a failed join must not use the invite up");
+    let used = rpc.join_party(join(2, "j3", "nonsense")).await.unwrap_err();
+    assert_eq!(used.code(), Code::AlreadyExists);
+
+    let mut wrong = create(1, "r9");
+    wrong.meta.as_mut().unwrap().session_token = "nobody".into();
+    assert_eq!(
+        rpc.create_party(wrong).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    let mut old = create(1, "r9");
+    old.meta.as_mut().unwrap().api = Some(pb::ApiVersion {
+        major: 9,
+        ..Default::default()
+    });
+    assert_eq!(
+        rpc.create_party(old).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        rpc.create_party(pb::CreatePartyRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    let huge = create(1, &"x".repeat(200));
+    assert_eq!(
+        rpc.create_party(huge).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+}
+
+#[tokio::test]
+async fn a_host_with_a_stale_generation_is_refused() {
+    let server = Server::start(ErpsConfig::default()).await;
+    let (_host, _events) = server.host(1).await;
+    let mut old = HostOptions::five_v_five(
+        server.options("host-secret"),
+        uuid::Uuid::from_u128(7).to_string(),
+        "tw",
+        "x",
+        1,
+    );
+    old.generation = 1;
+    let Err(Error::Rpc(status)) = Host::connect(old).await else {
+        panic!("an older process must not take over");
+    };
+    assert_eq!(status.code(), Code::FailedPrecondition);
+}
+#[tokio::test]
+async fn a_rejected_match_moves_on_and_players_keep_their_place() {
+    let server = Server::start(ErpsConfig::default()).await;
+    let (host, mut launches) = server.host(1).await;
+    let mut clients = Vec::new();
+    for name in ["x", "y"] {
+        clients.push(queued(&server, name, QueueMode::OneVsOne).await);
+    }
+    let accepting: Vec<_> = clients
+        .into_iter()
+        .map(|(mut client, mut events)| {
+            tokio::spawn(async move { into_match(&mut client, &mut events).await })
+        })
+        .collect();
+    let refused = next_launch(&mut launches).await;
+    host.reject(&refused.match_id, "disk full").await.unwrap();
+    // The only machine gets a rest of ten seconds, then the same players are offered again.
+    let next = next_launch(&mut launches).await;
+    assert_ne!(next.match_id, refused.match_id);
+    host.publish(&next.match_id, "game", tokens(&next))
+        .await
+        .unwrap();
+    for task in accepting {
+        assert_eq!(task.await.unwrap().match_id, next.match_id);
+    }
+}
+#[test]
+fn device_secrets_make_stable_private_accounts() {
+    use erps::grpc::{DeviceTokenValidator, TokenValidator};
+    let secret = "k3J9xQ7mZ2pL8vT4nR6sW1yB5cD0fGhA";
+    let id = DeviceTokenValidator.validate(secret).unwrap();
+    assert_eq!(id, DeviceTokenValidator.validate(secret).unwrap());
+    assert_ne!(
+        id,
+        DeviceTokenValidator
+            .validate(&secret.replace('k', "K"))
+            .unwrap()
+    );
+    for weak in ["", "short", &"a".repeat(64), &secret.repeat(9)] {
+        assert!(DeviceTokenValidator.validate(weak).is_err());
+    }
+}
+#[test]
+fn token_maps_are_read_from_text() {
+    use erps::grpc::{StaticTokenValidator, TokenValidator};
+    let id = uuid::Uuid::from_u128(5);
+    let map = StaticTokenValidator::from_json(&format!("{{\"secret\": \"{id}\"}}")).unwrap();
+    assert_eq!(map.validate("secret").unwrap().as_uuid(), id);
+    assert!(map.validate("other").is_err());
+    assert!(StaticTokenValidator::from_json("C:/tokens.json").is_err());
+}

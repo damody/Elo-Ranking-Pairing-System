@@ -4,9 +4,10 @@ allow_development_plaintext = true
 deterministic_seed = 1163022419
 
 command_queue_capacity = 65536
-event_queue_capacity = 1024
+event_queue_capacity = 64
 control_queue_capacity = 1024
-batch_window_ms = 3
+# Extra time to collect requests before handling them; 0 answers at once.
+batch_window_ms = 0
 
 ready_timeout_seconds = 15
 placement_timeout_seconds = 15
@@ -24,3 +25,10 @@ max_instances = 20
 "1v1" = 1
 "5v5" = 5
 "ffa8" = 4
+
+# Fill 5v5 matches with bots when people waited too long.
+[bot_fill]
+enabled = true
+after_seconds = 60
+join_after_seconds = 10
+level_ratings = [700, 850, 1000, 1150, 1300]

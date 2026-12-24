@@ -44,6 +44,9 @@ erps_event_queue_mode
 erps_event_proposal_id
 erps_event_revision
 erps_event_ticket_id
+erps_client_enqueue_with
+erps_event_team_bot_count
+erps_event_team_bot_level
 erps_event_team_count
 erps_event_team_player_count
 erps_event_team_player_id

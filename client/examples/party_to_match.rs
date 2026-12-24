@@ -20,6 +20,7 @@ async fn next_match(
             Some(Ok(Event::Matched {
                 match_id,
                 teams,
+                bots: _,
                 endpoint,
                 connection_token: _,
                 mode: _,

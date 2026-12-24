@@ -4,11 +4,8 @@ use crate::{
     components::{PartyState, QueueMode},
     config::ErpsConfig,
     id::{MatchId, PartyId, PlayerId, ProposalId, ServerGeneration, ServerId, TicketId},
-    matching::{
-        claim::Claims, dispatcher, five_v_five, free_for_all, one_v_one,
-        snapshot::CandidateSnapshot, PartyTicket,
-    },
-    party::{InviteStore, Party},
+    matching::{claim::Claims, PartyTicket},
+    party::{InviteStore, Party, PartyError},
     profile::{MemoryProfileProvider, PlayerProfile, PlayerProfileProvider},
     proposal::{cancellation_decisions, Proposal, ProposalState},
     server::{GameServer, Health, Instance, InstanceState, Registry, ServerLimits},
@@ -18,6 +15,8 @@ use erps_proto::v1::{
     matchmaking_service_server::MatchmakingService,
 };
 use specs::{Builder, Join, World, WorldExt};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
@@ -26,7 +25,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
     task::{Context, Poll},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_stream::{
@@ -35,14 +33,22 @@ use tokio_stream::{
 };
 use tonic::{Request, Response, Status};
 
+mod authority;
+use authority::*;
+
 type Job = Box<dyn FnOnce(&mut AuthorityState) + Send>;
 struct JobEnvelope {
     sequence: u64,
     apply: Job,
 }
+/// How often deadlines are checked and queues are matched.
+const TICK: std::time::Duration = std::time::Duration::from_millis(100);
+/// Requests handled before the clock is looked at again.
+const BATCH_LIMIT: usize = 1024;
 type RpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 struct DisconnectAwareEvents {
+    first: VecDeque<pb::ClientEvent>,
     inner: BroadcastStream<pb::ClientEvent>,
     core: CoreHandle,
     player: PlayerId,
@@ -51,6 +57,9 @@ struct DisconnectAwareEvents {
 impl Stream for DisconnectAwareEvents {
     type Item = Result<pb::ClientEvent, Status>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(event) = self.first.pop_front() {
+            return Poll::Ready(Some(Ok(event)));
+        }
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(event))) => Poll::Ready(Some(Ok(event))),
             Poll::Ready(Some(Err(_))) => Poll::Ready(Some(Err(Status::resource_exhausted(
@@ -83,50 +92,64 @@ impl CoreHandle {
         config: ErpsConfig,
         profiles: Arc<dyn PlayerProfileProvider>,
     ) -> Self {
+        Self::spawn_epoch(config, profiles, 0)
+    }
+    /// `id_epoch` must differ between processes that share stored state or game servers.
+    fn spawn_epoch(
+        config: ErpsConfig,
+        profiles: Arc<dyn PlayerProfileProvider>,
+        id_epoch: u64,
+    ) -> Self {
         let (tx, mut rx) = mpsc::channel::<JobEnvelope>(config.command_queue_capacity);
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let actor_metrics = metrics.clone();
         let sequence = Arc::new(AtomicU64::new(0));
         let actor_profiles = profiles.clone();
-        let batch_window = std::time::Duration::from_millis(config.batch_window_ms);
         tokio::spawn(async move {
+            let batch_window = std::time::Duration::from_millis(config.batch_window_ms);
             let mut state = AuthorityState::new(config, actor_metrics);
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            state.id_epoch = id_epoch;
+            state.restore(actor_profiles.open_matches());
+            let mut interval = tokio::time::interval(TICK);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                // Time comes first: a steady stream of requests must not delay deadlines.
                 tokio::select! {
                     biased;
-                    job = rx.recv() => match job {
-                        Some(job) => {
-                            tokio::time::sleep(batch_window).await;
-                            let mut batch = vec![job];
-                            while let Ok(job) = rx.try_recv() {
-                                batch.push(job);
-                            }
-                            batch.sort_by_key(|job| job.sequence);
-                            for job in batch {
-                                state.logical_clock = state.logical_clock.saturating_add(1);
-                                (job.apply)(&mut state);
-                            }
-                            state.rebuild_ecs();
-                            state.attempt_all_matches();
-                            state.rebuild_ecs();
-                            for (player, profile) in std::mem::take(&mut state.pending_profile_saves) {
-                                if actor_profiles.save(player, None, profile).await.is_err() {
-                                    state.metrics.invariant_failures.add(1);
-                                }
-                            }
-                        },
-                        None => break,
-                    },
                     _ = interval.tick() => {
-                        state.tick(now_ms());
-                        for (player, profile) in std::mem::take(&mut state.pending_profile_saves) {
-                            if actor_profiles.save(player, None, profile).await.is_err() {
-                                state.metrics.invariant_failures.add(1);
-                            }
+                        let now = state.now_ms();
+                        state.tick(now);
+                    }
+                    job = rx.recv() => {
+                        let Some(job) = job else {
+                            break;
+                        };
+                        if !batch_window.is_zero() {
+                            tokio::time::sleep(batch_window).await;
                         }
-                    },
+                        let mut batch = vec![job];
+                        while batch.len() < BATCH_LIMIT {
+                            let Ok(job) = rx.try_recv() else {
+                                break;
+                            };
+                            batch.push(job);
+                        }
+                        batch.sort_by_key(|job| job.sequence);
+                        for job in batch {
+                            state.logical_clock = state.logical_clock.saturating_add(1);
+                            (job.apply)(&mut state);
+                        }
+                    }
+                }
+                if state.has_unsaved() {
+                    match actor_profiles.commit(&state.unsaved()).await {
+                        Ok(()) => state.saved(),
+                        Err(error) => {
+                            // Kept in memory and tried again on the next step.
+                            tracing::error!(%error, "state could not be stored");
+                            state.metrics.invariant_failures.add(1);
+                        }
+                    }
                 }
             }
         });
@@ -149,21 +172,19 @@ impl CoreHandle {
             .await;
     }
     fn disconnected(&self, player: PlayerId, session_token: String) {
-        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.try_send(JobEnvelope {
-            sequence,
-            apply: Box::new(move |state| {
-                if state.current_session.get(&player) == Some(&session_token) {
-                    state.offline.insert(player);
-                    state.disconnect_deadlines.insert(
-                        player,
-                        now_ms().saturating_add(
-                            state.config.disconnect_grace_seconds.saturating_mul(1000),
-                        ),
-                    );
-                }
-            }),
-        });
+        let job = JobEnvelope {
+            sequence: self.sequence.fetch_add(1, Ordering::Relaxed),
+            apply: Box::new(move |state| state.unwatch(player, &session_token)),
+        };
+        // Losing this message would keep the player online forever.
+        if let Err(mpsc::error::TrySendError::Full(job)) = self.tx.try_send(job) {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let tx = self.tx.clone();
+                runtime.spawn(async move {
+                    let _ = tx.send(job).await;
+                });
+            }
+        }
     }
     async fn call<R: Send + 'static>(
         &self,
@@ -189,1542 +210,7 @@ impl CoreHandle {
     }
 }
 
-#[derive(Clone)]
-struct TicketRecord {
-    id: TicketId,
-    mode: QueueMode,
-    regions: Vec<String>,
-    enqueued_at: u64,
-    queued_since_ms: u64,
-}
-struct AuthorityState {
-    config: ErpsConfig,
-    next_domain_id: u64,
-    logical_clock: u64,
-    world: World,
-    metrics: Arc<crate::metrics::Metrics>,
-    sessions: BTreeMap<String, PlayerId>,
-    current_session: BTreeMap<PlayerId, String>,
-    disconnect_deadlines: BTreeMap<PlayerId, u64>,
-    offline: BTreeSet<PlayerId>,
-    parties: BTreeMap<PartyId, Party>,
-    player_party: BTreeMap<PlayerId, PartyId>,
-    invites: InviteStore,
-    tickets: BTreeMap<PartyId, TicketRecord>,
-    request_cache: BTreeMap<(PlayerId, String), pb::OperationResult>,
-    events: BTreeMap<PlayerId, broadcast::Sender<pb::ClientEvent>>,
-    registry: Registry,
-    proposals: BTreeMap<ProposalId, Proposal>,
-    player_proposal: BTreeMap<PlayerId, ProposalId>,
-    controls: BTreeMap<ServerId, mpsc::Sender<Result<pb::ErpsControl, Status>>>,
-    launches: BTreeMap<MatchId, (ServerId, ProposalId)>,
-    launch_deadlines: BTreeMap<MatchId, u64>,
-    placement_waiting: BTreeMap<ProposalId, u64>,
-    proposal_tickets: BTreeMap<ProposalId, Vec<(PartyId, TicketRecord)>>,
-    credit: BTreeMap<PlayerId, u8>,
-    recent_credit_violations: BTreeMap<PlayerId, u32>,
-    credit_suspended_until: BTreeMap<PlayerId, u64>,
-    completed_since_credit_recovery: BTreeMap<PlayerId, u32>,
-    ratings: BTreeMap<(PlayerId, QueueMode), i32>,
-    completed_games: BTreeMap<(PlayerId, QueueMode), u32>,
-    pending_profile_saves: Vec<(PlayerId, PlayerProfile)>,
-    player_match: BTreeMap<PlayerId, MatchId>,
-    completed_match_results: BTreeSet<MatchId>,
-    completed_match_result_order: VecDeque<MatchId>,
-    claims: Claims,
-}
-impl AuthorityState {
-    fn new(config: ErpsConfig, metrics: Arc<crate::metrics::Metrics>) -> Self {
-        let world = crate::world::build_world(&config);
-        Self {
-            config,
-            next_domain_id: 0,
-            logical_clock: 0,
-            world,
-            metrics,
-            sessions: BTreeMap::new(),
-            current_session: BTreeMap::new(),
-            disconnect_deadlines: BTreeMap::new(),
-            offline: BTreeSet::new(),
-            parties: BTreeMap::new(),
-            player_party: BTreeMap::new(),
-            invites: InviteStore::default(),
-            tickets: BTreeMap::new(),
-            request_cache: BTreeMap::new(),
-            events: BTreeMap::new(),
-            registry: Registry::default(),
-            proposals: BTreeMap::new(),
-            player_proposal: BTreeMap::new(),
-            controls: BTreeMap::new(),
-            launches: BTreeMap::new(),
-            launch_deadlines: BTreeMap::new(),
-            placement_waiting: BTreeMap::new(),
-            proposal_tickets: BTreeMap::new(),
-            credit: BTreeMap::new(),
-            recent_credit_violations: BTreeMap::new(),
-            credit_suspended_until: BTreeMap::new(),
-            completed_since_credit_recovery: BTreeMap::new(),
-            ratings: BTreeMap::new(),
-            completed_games: BTreeMap::new(),
-            pending_profile_saves: Vec::new(),
-            player_match: BTreeMap::new(),
-            completed_match_results: BTreeSet::new(),
-            completed_match_result_order: VecDeque::new(),
-            claims: Claims::default(),
-        }
-    }
-    fn next_uuid(&mut self, kind: u8) -> uuid::Uuid {
-        self.next_domain_id = self.next_domain_id.saturating_add(1);
-        uuid::Uuid::from_u128(
-            (u128::from(self.config.deterministic_seed) << 64)
-                | (u128::from(kind) << 56)
-                | u128::from(self.next_domain_id),
-        )
-    }
-
-    fn remember_completed_match_result(&mut self, match_id: MatchId) {
-        if self.completed_match_results.insert(match_id) {
-            self.completed_match_result_order.push_back(match_id);
-        }
-        if self.completed_match_result_order.len() > 4096 {
-            if let Some(expired) = self.completed_match_result_order.pop_front() {
-                self.completed_match_results.remove(&expired);
-            }
-        }
-    }
-    fn rebuild_ecs(&mut self) {
-        let entities: Vec<_> = self.world.entities().join().collect();
-        for entity in entities {
-            let _ = self.world.delete_entity(entity);
-        }
-        self.world.maintain();
-        let mut players: Vec<_> = self.sessions.values().copied().collect();
-        players.sort();
-        players.dedup();
-        for player in players {
-            let state = if self.player_match.contains_key(&player) {
-                crate::components::PlayerState::Matched
-            } else if self.player_proposal.contains_key(&player) {
-                crate::components::PlayerState::Proposed
-            } else if self
-                .player_party
-                .get(&player)
-                .is_some_and(|party| self.tickets.contains_key(party))
-            {
-                crate::components::PlayerState::Queued
-            } else {
-                crate::components::PlayerState::Idle
-            };
-            self.world
-                .create_entity()
-                .with(crate::components::PlayerIdentity(player))
-                .with(crate::components::CreditScore(
-                    self.credit.get(&player).copied().unwrap_or(100),
-                ))
-                .with(crate::components::EloRating(BTreeMap::from([
-                    (
-                        QueueMode::OneVsOne,
-                        *self
-                            .ratings
-                            .get(&(player, QueueMode::OneVsOne))
-                            .unwrap_or(&1000),
-                    ),
-                    (
-                        QueueMode::FiveVsFive,
-                        *self
-                            .ratings
-                            .get(&(player, QueueMode::FiveVsFive))
-                            .unwrap_or(&1000),
-                    ),
-                    (
-                        QueueMode::FreeForAll,
-                        *self
-                            .ratings
-                            .get(&(player, QueueMode::FreeForAll))
-                            .unwrap_or(&1000),
-                    ),
-                ])))
-                .with(state)
-                .build();
-        }
-        for party in self.parties.values() {
-            self.world
-                .create_entity()
-                .with(crate::components::PartyIdentity(party.id))
-                .with(crate::components::PartyName(party.name.clone()))
-                .with(crate::components::PartyMembers(party.members.clone()))
-                .with(crate::components::PartyLeader(party.leader))
-                .with(crate::components::PartyRevision(party.revision))
-                .with(party.state)
-                .build();
-        }
-        for (party_id, ticket) in &self.tickets {
-            let rating = self
-                .parties
-                .get(party_id)
-                .and_then(|party| {
-                    let ratings = party
-                        .members
-                        .iter()
-                        .map(|player| *self.ratings.get(&(*player, ticket.mode)).unwrap_or(&1000))
-                        .collect::<Vec<_>>();
-                    crate::matching::effective_rating_for_mode(
-                        ticket.mode,
-                        &ratings,
-                        self.config.party_size_rating_adjustment,
-                        self.config.party_spread_rating_adjustment,
-                        self.config.max_party_rating_spread,
-                    )
-                })
-                .unwrap_or(1000);
-            let search_delta = crate::matching::bucket::search_delta(
-                self.config.initial_elo_delta,
-                self.config.elo_step,
-                self.config.elo_step_seconds,
-                self.config.maximum_elo_delta,
-                0,
-                now_ms().saturating_sub(ticket.queued_since_ms) / 1000,
-            );
-            self.world
-                .create_entity()
-                .with(crate::components::TicketIdentity(ticket.id))
-                .with(crate::components::TicketMode(ticket.mode))
-                .with(crate::components::TicketRegions(ticket.regions.clone()))
-                .with(crate::components::EnqueuedAt(ticket.enqueued_at))
-                .with(crate::components::SearchRange {
-                    minimum: rating.saturating_sub(search_delta),
-                    maximum: rating.saturating_add(search_delta),
-                })
-                .with(crate::components::BucketOwner {
-                    region: ticket.regions.first().cloned().unwrap_or_default(),
-                    bucket: rating.div_euclid(100),
-                })
-                .with(crate::components::TicketState::Queued)
-                .with(crate::components::PartyIdentity(*party_id))
-                .build();
-        }
-        for proposal in self.proposals.values() {
-            self.world
-                .create_entity()
-                .with(crate::components::ProposalIdentity(proposal.id))
-                .with(crate::components::ProposalRoster(proposal.teams.clone()))
-                .with(crate::components::AcceptDeadline(proposal.deadline))
-                .with(crate::components::PlayerAcceptStates(
-                    proposal.responses.clone(),
-                ))
-                .build();
-        }
-        for server in self.registry.servers.values() {
-            self.world
-                .create_entity()
-                .with(crate::components::ServerIdentity(server.id))
-                .with(crate::components::Generation(server.generation))
-                .with(crate::components::ServerEndpoint(server.endpoint.clone()))
-                .with(crate::components::ServerRegion(server.region.clone()))
-                .with(crate::components::SupportedModes(server.modes.clone()))
-                .with(crate::components::Capacity {
-                    total: server.capacity_total,
-                    used: server.capacity_used,
-                })
-                .with(crate::components::ModeCosts(server.mode_costs.clone()))
-                .with(crate::components::InstanceCapacity {
-                    maximum: server.max_instances,
-                    running: server
-                        .instances
-                        .values()
-                        .filter(|i| i.state == InstanceState::Running)
-                        .count() as u16,
-                    reserved: server
-                        .instances
-                        .values()
-                        .filter(|i| i.state == InstanceState::Reserved)
-                        .count() as u16,
-                })
-                .with(crate::components::LastHeartbeat(server.last_heartbeat))
-                .with(match server.health {
-                    Health::Healthy => crate::components::ServerHealth::Healthy,
-                    Health::Unhealthy => crate::components::ServerHealth::Unhealthy,
-                    Health::Lost => crate::components::ServerHealth::Lost,
-                })
-                .with(crate::components::RecentLaunchFailures(server.failures))
-                .build();
-        }
-        self.world.maintain();
-        let mut snapshot = crate::metrics::MetricSnapshot {
-            party_structure_difference_sum: self
-                .metrics
-                .lifecycle
-                .read()
-                .party_structure_difference_sum,
-            elo_quality_sum: self.metrics.lifecycle.read().elo_quality_sum,
-            ..Default::default()
-        };
-        for (party_id, ticket) in &self.tickets {
-            let players = self
-                .parties
-                .get(party_id)
-                .map_or(0, |party| party.members.len() as u64);
-            for region in &ticket.regions {
-                *snapshot
-                    .queue_players
-                    .entry(crate::metrics::QueueLabel {
-                        mode: ticket.mode,
-                        region: region.clone(),
-                    })
-                    .or_default() += players;
-            }
-        }
-        snapshot.capacity_total = self
-            .registry
-            .servers
-            .values()
-            .map(|server| server.capacity_total as u64)
-            .sum();
-        snapshot.capacity_used = self
-            .registry
-            .servers
-            .values()
-            .map(|server| server.capacity_used as u64)
-            .sum();
-        snapshot.reservations = self
-            .registry
-            .servers
-            .values()
-            .flat_map(|server| server.instances.values())
-            .filter(|instance| instance.state == InstanceState::Reserved)
-            .count() as u64;
-        snapshot.running_instances = self
-            .registry
-            .servers
-            .values()
-            .flat_map(|server| server.instances.values())
-            .filter(|instance| instance.state == InstanceState::Running)
-            .count() as u64;
-        *self.metrics.lifecycle.write() = snapshot;
-    }
-    fn tick(&mut self, now: u64) {
-        let disconnected: Vec<_> = self
-            .disconnect_deadlines
-            .iter()
-            .filter_map(|(player, deadline)| (now > *deadline).then_some(*player))
-            .collect();
-        for player in disconnected {
-            self.disconnect_deadlines.remove(&player);
-            if let Some(party_id) = self.player_party.get(&player).copied() {
-                if let Some(proposal_id) = self.player_proposal.get(&player).copied() {
-                    if let Some(proposal) = self.proposals.get_mut(&proposal_id) {
-                        if let Some(response) = proposal.responses.get_mut(&player) {
-                            *response = crate::components::AcceptState::TimedOut;
-                            proposal.state = ProposalState::Cancelled;
-                        }
-                    }
-                    self.cancel_proposal(proposal_id, false);
-                } else if self.tickets.remove(&party_id).is_some() {
-                    if let Some(party) = self.parties.get_mut(&party_id) {
-                        party.state = PartyState::Idle;
-                        party.revision = party.revision.saturating_add(1);
-                    }
-                }
-            }
-        }
-        let expired: Vec<_> = self
-            .proposals
-            .iter_mut()
-            .filter_map(|(id, proposal)| proposal.expire(now).then_some(*id))
-            .collect();
-        for id in expired {
-            self.cancel_proposal(id, false);
-        }
-        let waiting: Vec<_> = self.placement_waiting.keys().copied().collect();
-        for proposal_id in waiting {
-            if self.launch(proposal_id).is_ok() {
-                self.placement_waiting.remove(&proposal_id);
-            } else if self
-                .placement_waiting
-                .get(&proposal_id)
-                .is_some_and(|deadline| now > *deadline)
-            {
-                self.placement_waiting.remove(&proposal_id);
-                self.cancel_proposal(proposal_id, true);
-            }
-        }
-        let unhealthy_after = self
-            .config
-            .heartbeat_interval_seconds
-            .saturating_mul(self.config.unhealthy_after_missed as u64)
-            .saturating_mul(1000);
-        let lost = self.registry.update_health(
-            now,
-            unhealthy_after,
-            self.config.lost_after_seconds.saturating_mul(1000),
-        );
-        for (match_id, was_running) in lost {
-            if let Some((_, proposal_id)) = self.launches.get(&match_id).copied() {
-                if was_running {
-                    if let Some(proposal) = self.proposals.get(&proposal_id) {
-                        for player in proposal.responses.keys() {
-                            if let Some(tx) = self.events.get(player) {
-                                self.metrics.event_queue_high.observe(tx.len() as u64);
-                                let _ = tx.send(pb::ClientEvent {
-                                    event: Some(pb::client_event::Event::ServerLostMatchId(
-                                        match_id.to_string(),
-                                    )),
-                                    deadline_ms: 0,
-                                });
-                            }
-                        }
-                    }
-                } else if let Some((server, _)) = self.launches.get(&match_id).copied() {
-                    if self.retry_launch(match_id, server, proposal_id).is_err() {
-                        self.cancel_proposal(proposal_id, true);
-                        self.launches.remove(&match_id);
-                        self.launch_deadlines.remove(&match_id);
-                    }
-                }
-            }
-        }
-        let timed_out: Vec<_> = self
-            .launch_deadlines
-            .iter()
-            .filter_map(|(match_id, deadline)| (now > *deadline).then_some(*match_id))
-            .collect();
-        for match_id in timed_out {
-            if let Some((server, proposal)) = self.launches.get(&match_id).copied() {
-                if self.retry_launch(match_id, server, proposal).is_err() {
-                    self.cancel_proposal(proposal, true);
-                    self.launches.remove(&match_id);
-                }
-            }
-        }
-        self.rebuild_ecs();
-        self.attempt_all_matches();
-    }
-    fn cancel_proposal(&mut self, proposal_id: ProposalId, infrastructure: bool) {
-        let Some(proposal) = self.proposals.get(&proposal_id).cloned() else {
-            return;
-        };
-        let decisions = cancellation_decisions(&proposal, infrastructure);
-        let affected_players: Vec<_> = decisions.iter().map(|decision| decision.player).collect();
-        let saved = self
-            .proposal_tickets
-            .remove(&proposal_id)
-            .unwrap_or_default();
-        self.claims.release(&proposal.tickets);
-        self.placement_waiting.remove(&proposal_id);
-        for decision in decisions {
-            self.player_proposal.remove(&decision.player);
-            if !infrastructure {
-                if let Some(
-                    cause @ (crate::credit::CreditCause::Rejected
-                    | crate::credit::CreditCause::TimedOut),
-                ) = decision.credit_cause
-                {
-                    let violations = self
-                        .recent_credit_violations
-                        .entry(decision.player)
-                        .or_default();
-                    let outcome = crate::credit::apply(
-                        self.credit.get(&decision.player).copied().unwrap_or(100),
-                        *violations,
-                        0,
-                        cause,
-                        crate::credit::CreditPolicy {
-                            reject_penalty: self.config.reject_credit_penalty,
-                            timeout_penalty: self.config.timeout_credit_penalty,
-                            minimum: self.config.minimum_credit,
-                            ..Default::default()
-                        },
-                    );
-                    *violations = outcome.suspension_steps;
-                    self.credit.insert(decision.player, outcome.score);
-                    self.completed_since_credit_recovery
-                        .insert(decision.player, 0);
-                    if !outcome.eligible {
-                        self.credit_suspended_until.insert(
-                            decision.player,
-                            now_ms().saturating_add(
-                                self.config
-                                    .credit_suspension_base_seconds
-                                    .saturating_mul(u64::from(outcome.suspension_steps))
-                                    .saturating_mul(1000),
-                            ),
-                        );
-                    }
-                    match cause {
-                        crate::credit::CreditCause::Rejected => {
-                            self.metrics.ready_rejects.add(1);
-                            self.metrics.credit_penalties.add(1);
-                        }
-                        crate::credit::CreditCause::TimedOut => {
-                            self.metrics.ready_timeouts.add(1);
-                            self.metrics.credit_penalties.add(1);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let reason = match decision.credit_cause {
-                Some(crate::credit::CreditCause::Rejected) => "rejected",
-                Some(crate::credit::CreditCause::TimedOut) => "timed_out",
-                Some(crate::credit::CreditCause::InfrastructureFailure) => "infrastructure_failure",
-                Some(crate::credit::CreditCause::CompletedMatch) => "completed",
-                None if decision.party_not_ready => "party_member_failed",
-                None => "other_player_failed",
-            };
-            let suspended_until = self
-                .credit_suspended_until
-                .get(&decision.player)
-                .copied()
-                .unwrap_or(0);
-            let credit = self.credit.get(&decision.player).copied().unwrap_or(100);
-            if let Some(sender) = self.events.get(&decision.player) {
-                let _ = sender.send(pb::ClientEvent {
-                    event: Some(pb::client_event::Event::ProposalCancelled(
-                        pb::ProposalCancelledEvent {
-                            proposal_id: proposal_id.to_string(),
-                            reason: reason.into(),
-                            credit: u32::from(credit),
-                            eligible: !credit_suspension_active(
-                                credit,
-                                self.config.minimum_credit,
-                                Some(suspended_until),
-                                now_ms(),
-                            ),
-                            credit_suspended_until_ms: suspended_until as i64,
-                        },
-                    )),
-                    deadline_ms: 0,
-                });
-            }
-        }
-        for (party_id, ticket) in saved {
-            let party_failed = self.parties.get(&party_id).is_some_and(|party| {
-                party.members.iter().any(|player| {
-                    proposal.responses.get(player).is_some_and(|state| {
-                        matches!(
-                            state,
-                            crate::components::AcceptState::Rejected
-                                | crate::components::AcceptState::TimedOut
-                        )
-                    })
-                })
-            });
-            if let Some(party) = self.parties.get_mut(&party_id) {
-                if party_failed && !infrastructure {
-                    party.state = PartyState::NotReady;
-                } else {
-                    party.state = PartyState::Queued;
-                    self.tickets.insert(party_id, ticket);
-                }
-                party.revision = party.revision.saturating_add(1);
-            }
-        }
-        let changed_parties: BTreeSet<_> = affected_players
-            .iter()
-            .filter_map(|player| self.player_party.get(player).copied())
-            .collect();
-        for party_id in changed_parties {
-            if let Some(party) = self.parties.get(&party_id) {
-                self.emit_party(party);
-            }
-        }
-        for player in affected_players {
-            self.pending_profile_saves
-                .push((player, self.current_profile(player)));
-        }
-    }
-    fn player(&self, token: &str) -> Result<PlayerId, Status> {
-        self.sessions
-            .get(token)
-            .copied()
-            .ok_or_else(|| Status::unauthenticated("invalid session token"))
-    }
-    fn meta(&self, meta: Option<&pb::MutationMeta>) -> Result<(PlayerId, String), Status> {
-        if self.config.drain_mode {
-            return Err(Status::unavailable("ERPS is draining"));
-        }
-        let meta = meta.ok_or_else(|| Status::invalid_argument("mutation meta is required"))?;
-        check_api(meta.api.as_ref())?;
-        if meta.request_id.is_empty() {
-            return Err(Status::invalid_argument("request_id is required"));
-        }
-        Ok((self.player(&meta.session_token)?, meta.request_id.clone()))
-    }
-    fn party_for(&self, id: &str) -> Result<PartyId, Status> {
-        PartyId::from_str(id).map_err(|_| Status::invalid_argument("invalid party_id"))
-    }
-    fn emit_party(&self, party: &Party) {
-        let event = pb::ClientEvent {
-            event: Some(pb::client_event::Event::Party(self.party_view(party))),
-            deadline_ms: 0,
-        };
-        for id in &party.members {
-            if let Some(tx) = self.events.get(id) {
-                let _ = tx.send(event.clone());
-            }
-        }
-    }
-    fn party_view(&self, party: &Party) -> pb::PartyView {
-        pb::PartyView {
-            party_id: party.id.to_string(),
-            name: party.name.clone(),
-            leader_id: party.leader.to_string(),
-            members: party
-                .members
-                .iter()
-                .map(|id| self.player_view(*id))
-                .collect(),
-            revision: party.revision,
-            state: format!("{:?}", party.state),
-        }
-    }
-    fn player_view(&self, player: PlayerId) -> pb::PlayerView {
-        let rating = |mode| *self.ratings.get(&(player, mode)).unwrap_or(&1000);
-        pb::PlayerView {
-            player_id: player.to_string(),
-            rating: rating(QueueMode::OneVsOne),
-            credit: u32::from(self.credit.get(&player).copied().unwrap_or(100)),
-            rating_one_v_one: rating(QueueMode::OneVsOne),
-            rating_five_v_five: rating(QueueMode::FiveVsFive),
-            rating_free_for_all: rating(QueueMode::FreeForAll),
-        }
-    }
-    fn client_state(&self, player: PlayerId) -> pb::ClientState {
-        let party = self
-            .player_party
-            .get(&player)
-            .and_then(|id| self.parties.get(id));
-        let ticket = party.and_then(|p| self.tickets.get(&p.id));
-        let proposal_id = self.player_proposal.get(&player);
-        let proposal = proposal_id.and_then(|proposal_id| self.proposals.get(proposal_id));
-        let proposal_regions = proposal_id
-            .and_then(|proposal_id| self.proposal_tickets.get(proposal_id))
-            .and_then(|tickets| {
-                tickets
-                    .iter()
-                    .map(|(_, ticket)| ticket.regions.iter().cloned().collect::<BTreeSet<_>>())
-                    .reduce(|left, right| left.intersection(&right).cloned().collect())
-            })
-            .map(|regions| regions.into_iter().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let credit = self.credit.get(&player).copied().unwrap_or(100);
-        let suspended_until = self
-            .credit_suspended_until
-            .get(&player)
-            .copied()
-            .filter(|deadline| {
-                credit_suspension_active(
-                    credit,
-                    self.config.minimum_credit,
-                    Some(*deadline),
-                    now_ms(),
-                )
-            })
-            .unwrap_or(0);
-        pb::ClientState {
-            player_id: player.to_string(),
-            party: party.map(|party| self.party_view(party)),
-            ticket_id: ticket.map(|t| t.id.to_string()).unwrap_or_default(),
-            proposal_id: self
-                .player_proposal
-                .get(&player)
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-            match_id: self
-                .player_match
-                .get(&player)
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-            profile: Some(self.player_view(player)),
-            credit_suspended_until_ms: suspended_until as i64,
-            queue_mode: ticket
-                .map(|ticket| pb_mode(ticket.mode))
-                .or_else(|| proposal.map(|proposal| pb_mode(proposal_mode(proposal))))
-                .unwrap_or(pb::QueueMode::Unspecified as i32),
-            allowed_regions: ticket
-                .map(|ticket| ticket.regions.clone())
-                .unwrap_or(proposal_regions),
-            proposal_deadline_ms: proposal
-                .map(|proposal| proposal.deadline as i64)
-                .unwrap_or(0),
-        }
-    }
-    fn cached(&self, p: PlayerId, r: &str) -> Option<pb::OperationResult> {
-        self.request_cache.get(&(p, r.to_owned())).cloned()
-    }
-    fn remember(&mut self, p: PlayerId, r: String, v: pb::OperationResult) -> pb::OperationResult {
-        self.request_cache.insert((p, r), v.clone());
-        v
-    }
-    fn current_profile(&self, player: PlayerId) -> PlayerProfile {
-        PlayerProfile {
-            ratings: BTreeMap::from([
-                (
-                    QueueMode::OneVsOne,
-                    *self
-                        .ratings
-                        .get(&(player, QueueMode::OneVsOne))
-                        .unwrap_or(&1000),
-                ),
-                (
-                    QueueMode::FiveVsFive,
-                    *self
-                        .ratings
-                        .get(&(player, QueueMode::FiveVsFive))
-                        .unwrap_or(&1000),
-                ),
-                (
-                    QueueMode::FreeForAll,
-                    *self
-                        .ratings
-                        .get(&(player, QueueMode::FreeForAll))
-                        .unwrap_or(&1000),
-                ),
-            ]),
-            completed_matches: BTreeMap::from([
-                (
-                    QueueMode::OneVsOne,
-                    *self
-                        .completed_games
-                        .get(&(player, QueueMode::OneVsOne))
-                        .unwrap_or(&0),
-                ),
-                (
-                    QueueMode::FiveVsFive,
-                    *self
-                        .completed_games
-                        .get(&(player, QueueMode::FiveVsFive))
-                        .unwrap_or(&0),
-                ),
-                (
-                    QueueMode::FreeForAll,
-                    *self
-                        .completed_games
-                        .get(&(player, QueueMode::FreeForAll))
-                        .unwrap_or(&0),
-                ),
-            ]),
-            credit: self.credit.get(&player).copied().unwrap_or(100),
-            recent_credit_violations: self
-                .recent_credit_violations
-                .get(&player)
-                .copied()
-                .unwrap_or(0),
-        }
-    }
-    fn ecs_tickets(&self, mode: QueueMode, region: &str) -> Vec<PartyTicket> {
-        let entities = self.world.entities();
-        let party_ids = self
-            .world
-            .read_storage::<crate::components::PartyIdentity>();
-        let party_members = self.world.read_storage::<crate::components::PartyMembers>();
-        let party_revisions = self
-            .world
-            .read_storage::<crate::components::PartyRevision>();
-        let ticket_ids = self
-            .world
-            .read_storage::<crate::components::TicketIdentity>();
-        let ticket_modes = self.world.read_storage::<crate::components::TicketMode>();
-        let ticket_regions = self
-            .world
-            .read_storage::<crate::components::TicketRegions>();
-        let enqueued = self.world.read_storage::<crate::components::EnqueuedAt>();
-        let player_ids = self
-            .world
-            .read_storage::<crate::components::PlayerIdentity>();
-        let elo = self.world.read_storage::<crate::components::EloRating>();
-        let player_ratings: BTreeMap<_, _> = (&player_ids, &elo)
-            .join()
-            .map(|(player, ratings)| (player.0, ratings.0.clone()))
-            .collect();
-        let parties: BTreeMap<_, _> = (&entities, &party_ids, &party_members, &party_revisions)
-            .join()
-            .filter(|(entity, _, _, _)| ticket_ids.get(*entity).is_none())
-            .map(|(_, id, members, revision)| (id.0, (members.0.clone(), revision.0)))
-            .collect();
-        (
-            &party_ids,
-            &ticket_ids,
-            &ticket_modes,
-            &ticket_regions,
-            &enqueued,
-        )
-            .join()
-            .filter_map(|(party, ticket, ticket_mode, regions, enqueued)| {
-                let (members, revision) = parties.get(&party.0)?;
-                (ticket_mode.0 == mode && regions.0.iter().any(|candidate| candidate == region))
-                    .then(|| {
-                        let ratings: Vec<_> = members
-                            .iter()
-                            .map(|player| {
-                                player_ratings
-                                    .get(player)
-                                    .and_then(|values| values.get(&mode))
-                                    .copied()
-                                    .unwrap_or(1000)
-                            })
-                            .collect();
-                        let wait_seconds = now_ms().saturating_sub(
-                            self.tickets
-                                .get(&party.0)
-                                .map_or(0, |ticket| ticket.queued_since_ms),
-                        ) / 1000;
-                        Some(PartyTicket {
-                            id: ticket.0,
-                            party: party.0,
-                            members: members.clone(),
-                            effective_rating: crate::matching::effective_rating_for_mode(
-                                mode,
-                                &ratings,
-                                self.config.party_size_rating_adjustment,
-                                self.config.party_spread_rating_adjustment,
-                                self.config.max_party_rating_spread,
-                            )?,
-                            ratings,
-                            enqueued_at: enqueued.0,
-                            revision: *revision,
-                            region: region.to_owned(),
-                            mode,
-                            search_delta: crate::matching::bucket::search_delta(
-                                self.config.initial_elo_delta,
-                                self.config.elo_step,
-                                self.config.elo_step_seconds,
-                                self.config.maximum_elo_delta,
-                                0,
-                                wait_seconds,
-                            ),
-                            wait_seconds,
-                        })
-                    })
-                    .flatten()
-            })
-            .collect()
-    }
-    fn attempt_all_matches(&mut self) {
-        let queues: BTreeSet<_> = self
-            .tickets
-            .values()
-            .flat_map(|ticket| {
-                ticket
-                    .regions
-                    .iter()
-                    .cloned()
-                    .map(move |region| (ticket.mode, region))
-            })
-            .collect();
-        for (mode, region) in queues {
-            self.attempt_match_batch(mode, &region);
-        }
-    }
-    fn attempt_match_batch(&mut self, mode: QueueMode, region: &str) -> usize {
-        if !crate::placement::feasible(&self.registry, mode, region) {
-            return 0;
-        }
-        // Specs storages are the authoritative matching snapshot boundary. Domain maps are
-        // deterministic lookup indexes used by command validation and atomic commit only.
-        self.rebuild_ecs();
-        let tickets = self.ecs_tickets(mode, region);
-        let snapshot = CandidateSnapshot::new(tickets.clone());
-        let workers = std::thread::available_parallelism().map_or(1, usize::from);
-        let candidate_started = std::time::Instant::now();
-        let candidates = dispatcher::generate(&snapshot, workers, 1024, |items| match mode {
-            QueueMode::OneVsOne => one_v_one::build(items),
-            QueueMode::FiveVsFive => five_v_five::build(items, 1024),
-            QueueMode::FreeForAll => free_for_all::build(items, 1024),
-        });
-        self.metrics
-            .candidate_compute_us
-            .observe(candidate_started.elapsed().as_micros() as u64);
-        let mut committed = 0;
-        for candidate in candidates {
-            let commit_started = std::time::Instant::now();
-            if !self.claims.commit(&candidate, |ticket_id| {
-                tickets.iter().any(|ticket| {
-                    ticket.id == ticket_id
-                        && self.parties.get(&ticket.party).is_some_and(|party| {
-                            party.revision == ticket.revision
-                                && party.state == PartyState::Queued
-                                && party.members.iter().all(|player| {
-                                    !self.offline.contains(player)
-                                        && !self.player_proposal.contains_key(player)
-                                        && !self.player_match.contains_key(player)
-                                })
-                        })
-                        && self.tickets.contains_key(&ticket.party)
-                })
-            }) {
-                continue;
-            }
-            self.commit_candidate(candidate, &tickets, mode, region);
-            self.metrics
-                .commit_us
-                .observe(commit_started.elapsed().as_micros() as u64);
-            committed += 1;
-        }
-        committed
-    }
-    fn commit_candidate(
-        &mut self,
-        candidate: crate::matching::Candidate,
-        tickets: &[PartyTicket],
-        mode: QueueMode,
-        region: &str,
-    ) {
-        let selected: Vec<PartyId> = candidate
-            .tickets
-            .iter()
-            .filter_map(|id| tickets.iter().find(|t| t.id == *id).map(|t| t.party))
-            .collect();
-        let owners: BTreeMap<PlayerId, PartyId> = selected
-            .iter()
-            .filter_map(|id| self.parties.get(id).map(|p| (id, p)))
-            .flat_map(|(id, p)| p.members.iter().map(move |v| (*v, *id)))
-            .collect();
-        let mut proposal = Proposal::from_candidate(
-            &candidate,
-            owners,
-            now_ms(),
-            self.config.ready_timeout_seconds * 1000,
-        );
-        proposal.id = ProposalId::from_uuid(self.next_uuid(3));
-        let proposal_id = proposal.id;
-        let oldest_queued_since = selected
-            .iter()
-            .filter_map(|party| self.tickets.get(party).map(|ticket| ticket.queued_since_ms))
-            .min()
-            .unwrap_or_else(now_ms);
-        self.metrics.queue_wait_us.observe(
-            now_ms()
-                .saturating_sub(oldest_queued_since)
-                .saturating_mul(1000),
-        );
-        {
-            let mut lifecycle = self.metrics.lifecycle.write();
-            lifecycle.party_structure_difference_sum = lifecycle
-                .party_structure_difference_sum
-                .saturating_add(candidate.quality_key.2.unsigned_abs() as u64);
-            lifecycle.elo_quality_sum = lifecycle
-                .elo_quality_sum
-                .saturating_add(candidate.quality_key.0.unsigned_abs() as u64)
-                .saturating_add(candidate.quality_key.1.unsigned_abs() as u64);
-        }
-        let mut saved_tickets = Vec::new();
-        for party_id in selected {
-            if let Some(ticket) = self.tickets.remove(&party_id) {
-                saved_tickets.push((party_id, ticket));
-            }
-            if let Some(p) = self.parties.get_mut(&party_id) {
-                p.state = PartyState::AwaitingAccept;
-                p.revision += 1;
-            }
-        }
-        self.proposal_tickets.insert(proposal_id, saved_tickets);
-        for player in proposal.responses.keys() {
-            self.player_proposal.insert(*player, proposal_id);
-            if let Some(tx) = self.events.get(player) {
-                self.metrics.event_queue_high.observe(tx.len() as u64);
-                let _ = tx.send(pb::ClientEvent {
-                    event: Some(pb::client_event::Event::ProposalId(proposal_id.to_string())),
-                    deadline_ms: proposal.deadline as i64,
-                });
-            }
-        }
-        self.proposals.insert(proposal_id, proposal);
-        self.metrics.matches.add(1);
-        tracing::info!(%proposal_id, ?mode, region, "match proposal created");
-    }
-    fn launch(&mut self, proposal_id: ProposalId) -> Result<MatchId, Status> {
-        let proposal = self
-            .proposals
-            .get(&proposal_id)
-            .cloned()
-            .ok_or_else(|| Status::not_found("proposal"))?;
-        let mode = if proposal.teams.len() == 8 {
-            QueueMode::FreeForAll
-        } else if proposal.teams.iter().map(Vec::len).sum::<usize>() == 10 {
-            QueueMode::FiveVsFive
-        } else {
-            QueueMode::OneVsOne
-        };
-        let allowed_regions = self
-            .proposal_tickets
-            .get(&proposal_id)
-            .map(|tickets| {
-                tickets
-                    .iter()
-                    .map(|(_, ticket)| ticket.regions.iter().cloned().collect::<BTreeSet<_>>())
-                    .reduce(|left, right| left.intersection(&right).cloned().collect())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        let server_id = self
-            .registry
-            .servers
-            .values()
-            .filter(|s| {
-                s.health == Health::Healthy
-                    && allowed_regions.contains(&s.region)
-                    && s.modes.contains(&mode)
-                    && self.controls.contains_key(&s.id)
-                    && s.instances.len() < s.max_instances as usize
-            })
-            .filter_map(|s| {
-                let cost = s.mode_costs.get(&mode).copied()?;
-                let required = s.capacity_used.checked_add(cost)?;
-                let remaining = s.capacity_total.checked_sub(required)?;
-                let load_ppm =
-                    u64::from(s.capacity_used) * 1_000_000 / u64::from(s.capacity_total.max(1));
-                Some((remaining, load_ppm, s.failures, s.instances.len(), s.id))
-            })
-            .min()
-            .map(|choice| choice.4)
-            .ok_or_else(|| Status::unavailable("no feasible game server"))?;
-        let match_id = MatchId::from_uuid(self.next_uuid(4));
-        let server = self.registry.servers.get_mut(&server_id).unwrap();
-        let cost = server.mode_costs[&mode];
-        server.capacity_used += cost;
-        server.instances.insert(
-            match_id,
-            Instance {
-                match_id,
-                cost,
-                state: InstanceState::Reserved,
-                endpoint: None,
-                connection_token: None,
-            },
-        );
-        let teams = proposal
-            .teams
-            .iter()
-            .enumerate()
-            .map(|(i, p)| pb::Team {
-                team_index: i as u32,
-                player_ids: p.iter().map(ToString::to_string).collect(),
-            })
-            .collect();
-        let command = pb::ErpsControl {
-            message: Some(pb::erps_control::Message::Launch(pb::LaunchMatch {
-                match_id: match_id.to_string(),
-                mode: pb_mode(mode),
-                teams,
-                reserved_cost: cost,
-            })),
-        };
-        let control = self
-            .controls
-            .get(&server_id)
-            .ok_or_else(|| Status::unavailable("server control stream unavailable"))?;
-        self.metrics
-            .control_queue_high
-            .observe(control.max_capacity().saturating_sub(control.capacity()) as u64);
-        let sent = control.try_send(Ok(command));
-        if sent.is_err() {
-            let _ = crate::placement::release(&mut self.registry, server_id, match_id);
-            return Err(Status::resource_exhausted("server control stream full"));
-        }
-        self.launches.insert(match_id, (server_id, proposal_id));
-        self.launch_deadlines.insert(
-            match_id,
-            now_ms().saturating_add(self.config.placement_timeout_seconds * 1000),
-        );
-        Ok(match_id)
-    }
-    fn retry_launch(
-        &mut self,
-        match_id: MatchId,
-        failed_server: ServerId,
-        proposal_id: ProposalId,
-    ) -> Result<(), Status> {
-        let proposal = self
-            .proposals
-            .get(&proposal_id)
-            .ok_or_else(|| Status::not_found("proposal"))?;
-        let mode = proposal_mode(proposal);
-        let region = self
-            .proposal_tickets
-            .get(&proposal_id)
-            .and_then(|tickets| {
-                tickets
-                    .iter()
-                    .map(|(_, ticket)| ticket.regions.iter().cloned().collect::<BTreeSet<_>>())
-                    .reduce(|left, right| left.intersection(&right).cloned().collect())
-            })
-            .and_then(|regions| regions.into_iter().next())
-            .ok_or_else(|| Status::failed_precondition("proposal has no common region"))?;
-        let server_id = crate::placement::retry_after_failure(
-            &mut self.registry,
-            failed_server,
-            match_id,
-            mode,
-            &region,
-        )
-        .map_err(|_| Status::unavailable("no alternate game server"))?;
-        let cost = self.registry.servers[&server_id].instances[&match_id].cost;
-        let teams = proposal
-            .teams
-            .iter()
-            .enumerate()
-            .map(|(i, players)| pb::Team {
-                team_index: i as u32,
-                player_ids: players.iter().map(ToString::to_string).collect(),
-            })
-            .collect();
-        let sent = self.controls.get(&server_id).map(|control| {
-            self.metrics
-                .control_queue_high
-                .observe(control.max_capacity().saturating_sub(control.capacity()) as u64);
-            control.try_send(Ok(pb::ErpsControl {
-                message: Some(pb::erps_control::Message::Launch(pb::LaunchMatch {
-                    match_id: match_id.to_string(),
-                    mode: pb_mode(mode),
-                    teams,
-                    reserved_cost: cost,
-                })),
-            }))
-        });
-        if !matches!(sent, Some(Ok(()))) {
-            let _ = crate::placement::release(&mut self.registry, server_id, match_id);
-            return Err(Status::unavailable(
-                "alternate game server control stream unavailable",
-            ));
-        }
-        self.launches.insert(match_id, (server_id, proposal_id));
-        self.launch_deadlines.insert(
-            match_id,
-            now_ms().saturating_add(self.config.placement_timeout_seconds * 1000),
-        );
-        Ok(())
-    }
-    fn launch_result(
-        &mut self,
-        server_id: ServerId,
-        result: pb::LaunchResult,
-    ) -> Result<(), Status> {
-        let match_id = MatchId::from_str(&result.match_id)
-            .map_err(|_| Status::invalid_argument("match_id"))?;
-        let (owner, proposal_id) = self
-            .launches
-            .get(&match_id)
-            .copied()
-            .ok_or_else(|| Status::not_found("launch"))?;
-        if owner != server_id {
-            return Err(Status::permission_denied(
-                "launch belongs to another server",
-            ));
-        }
-        let proposal = self
-            .proposals
-            .get(&proposal_id)
-            .ok_or_else(|| Status::not_found("proposal"))?;
-        let server = self
-            .registry
-            .servers
-            .get_mut(&server_id)
-            .ok_or_else(|| Status::not_found("server"))?;
-        let instance = server
-            .instances
-            .get_mut(&match_id)
-            .ok_or_else(|| Status::not_found("instance"))?;
-        if result.state.eq_ignore_ascii_case("accepted") {
-            match instance.state {
-                InstanceState::Reserved => instance.state = InstanceState::Accepted,
-                InstanceState::Accepted => return Ok(()),
-                _ => {
-                    return Err(Status::failed_precondition(
-                        "launch acceptance is only valid for a reserved instance",
-                    ));
-                }
-            }
-            tracing::info!(%match_id, %server_id, "game instance accepted launch");
-        } else if result.state.eq_ignore_ascii_case("ready") {
-            if result.endpoint.trim().is_empty() || result.connection_token.trim().is_empty() {
-                return Err(Status::invalid_argument(
-                    "ready launch requires endpoint and connection_token",
-                ));
-            }
-            if !matches!(
-                instance.state,
-                InstanceState::Accepted | InstanceState::Ready | InstanceState::Running
-            ) {
-                return Err(Status::failed_precondition(
-                    "launch readiness requires an accepted instance",
-                ));
-            }
-            let already_published = proposal
-                .responses
-                .keys()
-                .all(|player| self.player_match.get(player) == Some(&match_id));
-            if already_published {
-                instance.state = InstanceState::Running;
-                instance.endpoint = Some(result.endpoint);
-                instance.connection_token = Some(result.connection_token);
-                self.launch_deadlines.remove(&match_id);
-                return Ok(());
-            }
-            if let Some(deadline) = self.launch_deadlines.remove(&match_id) {
-                let started_at =
-                    deadline.saturating_sub(self.config.placement_timeout_seconds * 1000);
-                self.metrics
-                    .launch_us
-                    .observe(now_ms().saturating_sub(started_at).saturating_mul(1000));
-            }
-            tracing::info!(%match_id, %server_id, "game instance ready");
-            instance.state = InstanceState::Ready;
-            instance.endpoint = Some(result.endpoint.clone());
-            instance.connection_token = Some(result.connection_token.clone());
-            let mode = if proposal.teams.len() == 8 {
-                QueueMode::FreeForAll
-            } else if proposal.teams.iter().map(Vec::len).sum::<usize>() == 10 {
-                QueueMode::FiveVsFive
-            } else {
-                QueueMode::OneVsOne
-            };
-            let matched = pb::MatchEvent {
-                match_id: match_id.to_string(),
-                mode: pb_mode(mode),
-                teams: proposal
-                    .teams
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| pb::Team {
-                        team_index: i as u32,
-                        player_ids: p.iter().map(ToString::to_string).collect(),
-                    })
-                    .collect(),
-                endpoint: result.endpoint,
-                connection_token: result.connection_token,
-            };
-            for player in proposal.responses.keys() {
-                self.player_match.insert(*player, match_id);
-                self.player_proposal.remove(player);
-                if let Some(tx) = self.events.get(player) {
-                    self.metrics.event_queue_high.observe(tx.len() as u64);
-                    let _ = tx.send(pb::ClientEvent {
-                        event: Some(pb::client_event::Event::Matched(matched.clone())),
-                        deadline_ms: 0,
-                    });
-                }
-            }
-            // Once the connectable match is published, the instance is authoritative Running.
-            // Keeping it in Ready would incorrectly make heartbeat loss eligible for retry/migration.
-            instance.state = InstanceState::Running;
-            let matched_parties: Vec<_> = self
-                .proposal_tickets
-                .get(&proposal_id)
-                .into_iter()
-                .flatten()
-                .filter_map(|(party_id, _)| {
-                    let party = self.parties.get_mut(party_id)?;
-                    party.state = PartyState::Matched;
-                    Some(party.clone())
-                })
-                .collect();
-            for party in &matched_parties {
-                self.emit_party(party);
-            }
-        } else if result.state.eq_ignore_ascii_case("rejected")
-            || result.state.eq_ignore_ascii_case("failed")
-        {
-            if !matches!(
-                instance.state,
-                InstanceState::Reserved | InstanceState::Accepted
-            ) {
-                return Err(Status::failed_precondition(
-                    "launch rejection is only valid before an instance is ready",
-                ));
-            }
-            self.metrics.launch_failures.add(1);
-            let _ = server;
-            self.retry_launch(match_id, server_id, proposal_id)?;
-        } else {
-            return Err(Status::invalid_argument("unknown launch result state"));
-        }
-        Ok(())
-    }
-
-    fn apply_server_control(
-        &mut self,
-        id: ServerId,
-        generation: ServerGeneration,
-        reply_stream: mpsc::Sender<Result<pb::ErpsControl, Status>>,
-        message: Option<pb::server_control::Message>,
-    ) -> Result<(), Status> {
-        if !self.registry.is_current_generation(id, generation) {
-            // A replaced process may keep its old stream alive briefly. Every control message
-            // from it is ignored before it can replace the current sender or mutate the new
-            // generation's ledger.
-            return Ok(());
-        }
-        self.controls.insert(id, reply_stream.clone());
-        match message {
-            Some(pb::server_control::Message::Heartbeat(heartbeat)) => self
-                .registry
-                .heartbeat(id, generation, now_ms(), heartbeat.capacity_used)
-                .map_err(|error| Status::failed_precondition(error.to_string()))?,
-            Some(pb::server_control::Message::LaunchResult(result)) => {
-                self.launch_result(id, result)?
-            }
-            Some(pb::server_control::Message::Instance(value)) => {
-                let match_id = MatchId::from_str(&value.match_id)
-                    .map_err(|_| Status::invalid_argument("match_id"))?;
-                let server = self
-                    .registry
-                    .servers
-                    .get_mut(&id)
-                    .ok_or_else(|| Status::not_found("server"))?;
-                let instance = server
-                    .instances
-                    .get_mut(&match_id)
-                    .ok_or_else(|| Status::not_found("instance"))?;
-                if instance.cost != value.reserved_cost {
-                    return Err(Status::failed_precondition(
-                        "reported instance cost differs from reservation",
-                    ));
-                }
-                let previous = instance.state;
-                let next = parse_instance(&value.state)?;
-                if !valid_reported_instance_transition(previous, next) {
-                    return Err(Status::failed_precondition(
-                        "invalid game instance lifecycle transition",
-                    ));
-                }
-                if matches!(next, InstanceState::Ready | InstanceState::Running)
-                    && (value.endpoint.trim().is_empty()
-                        || value.connection_token.trim().is_empty())
-                {
-                    return Err(Status::invalid_argument(
-                        "ready or running instance requires endpoint and connection_token",
-                    ));
-                }
-                instance.state = next;
-                if matches!(next, InstanceState::Ready | InstanceState::Running) {
-                    instance.endpoint = Some(value.endpoint);
-                    instance.connection_token = Some(value.connection_token);
-                }
-            }
-            Some(pb::server_control::Message::MatchResult(result)) => {
-                let match_id = MatchId::from_str(&result.match_id)
-                    .map_err(|_| Status::invalid_argument("match_id"))?;
-                if !self.completed_match_results.contains(&match_id) {
-                    self.finish_match(id, result)?;
-                    self.remember_completed_match_result(match_id);
-                }
-                reply_stream
-                    .try_send(Ok(pb::ErpsControl {
-                        message: Some(pb::erps_control::Message::MatchResultAck(
-                            match_id.to_string(),
-                        )),
-                    }))
-                    .map_err(|_| Status::unavailable("match result acknowledgement queue full"))?;
-            }
-            None => {}
-        }
-        Ok(())
-    }
-    fn finish_match(&mut self, server_id: ServerId, result: pb::MatchResult) -> Result<(), Status> {
-        let match_id = MatchId::from_str(&result.match_id)
-            .map_err(|_| Status::invalid_argument("match_id"))?;
-        let (owner, proposal_id) = self
-            .launches
-            .get(&match_id)
-            .copied()
-            .ok_or_else(|| Status::not_found("match"))?;
-        if owner != server_id {
-            return Err(Status::permission_denied("match belongs to another server"));
-        }
-        let instance = self
-            .registry
-            .servers
-            .get(&server_id)
-            .and_then(|server| server.instances.get(&match_id))
-            .ok_or_else(|| Status::not_found("instance"))?;
-        if instance.state != InstanceState::Running {
-            return Err(Status::failed_precondition(
-                "match result requires a running instance",
-            ));
-        }
-        let proposal = self
-            .proposals
-            .get(&proposal_id)
-            .cloned()
-            .ok_or_else(|| Status::not_found("proposal"))?;
-        let mode = proposal_mode(&proposal);
-        let mut ranks = BTreeMap::new();
-        for placement in result.placements {
-            let player = PlayerId::from_str(&placement.player_id)
-                .map_err(|_| Status::invalid_argument("placement player_id"))?;
-            let rank = u8::try_from(placement.rank)
-                .ok()
-                .filter(|rank| *rank > 0)
-                .ok_or_else(|| Status::invalid_argument("placement rank"))?;
-            if ranks.insert(player, rank).is_some() {
-                return Err(Status::invalid_argument("duplicate placement player"));
-            }
-        }
-        let roster: BTreeSet<_> = proposal.teams.iter().flatten().copied().collect();
-        if ranks.keys().copied().collect::<BTreeSet<_>>() != roster {
-            return Err(Status::invalid_argument(
-                "placements must cover the exact roster",
-            ));
-        }
-        if ranks.values().any(|rank| usize::from(*rank) > roster.len()) {
-            return Err(Status::invalid_argument("placement rank exceeds roster"));
-        }
-        if mode == QueueMode::FiveVsFive {
-            let team_rank = |team: &[PlayerId]| {
-                team.first()
-                    .and_then(|first| ranks.get(first).copied())
-                    .filter(|rank| team.iter().all(|player| ranks.get(player) == Some(rank)))
-            };
-            let first = team_rank(&proposal.teams[0]);
-            let second = team_rank(&proposal.teams[1]);
-            if first.is_none() || second.is_none() || first == second {
-                return Err(Status::invalid_argument(
-                    "5v5 placements require one consistent, distinct rank per team",
-                ));
-            }
-        }
-        let policy = crate::rating::RatingPolicy {
-            established_k: self.config.elo_established_k,
-            provisional_k: self.config.elo_provisional_k,
-            provisional_matches: self.config.elo_provisional_matches,
-            maximum_delta: self.config.elo_maximum_match_delta,
-        };
-        match mode {
-            QueueMode::OneVsOne => {
-                let a = proposal.teams[0][0];
-                let b = proposal.teams[1][0];
-                let ar = *self.ratings.get(&(a, mode)).unwrap_or(&1000);
-                let br = *self.ratings.get(&(b, mode)).unwrap_or(&1000);
-                let score = if ranks[&a] < ranks[&b] {
-                    1.0
-                } else if ranks[&a] == ranks[&b] {
-                    0.5
-                } else {
-                    0.0
-                };
-                let (next_a, next_b) = crate::rating::one_vs_one(
-                    ar,
-                    br,
-                    score,
-                    *self.completed_games.get(&(a, mode)).unwrap_or(&0),
-                    *self.completed_games.get(&(b, mode)).unwrap_or(&0),
-                    policy,
-                );
-                self.ratings.insert((a, mode), next_a);
-                self.ratings.insert((b, mode), next_b);
-            }
-            QueueMode::FiveVsFive => {
-                let first_wins = ranks[&proposal.teams[0][0]] < ranks[&proposal.teams[1][0]];
-                let (winners, losers) = if first_wins {
-                    (&proposal.teams[0], &proposal.teams[1])
-                } else {
-                    (&proposal.teams[1], &proposal.teams[0])
-                };
-                let winner_ratings: Vec<_> = winners
-                    .iter()
-                    .map(|p| *self.ratings.get(&(*p, mode)).unwrap_or(&1000))
-                    .collect();
-                let loser_ratings: Vec<_> = losers
-                    .iter()
-                    .map(|p| *self.ratings.get(&(*p, mode)).unwrap_or(&1000))
-                    .collect();
-                let winner_completed = winners
-                    .iter()
-                    .map(|player| *self.completed_games.get(&(*player, mode)).unwrap_or(&0))
-                    .collect::<Vec<_>>();
-                let loser_completed = losers
-                    .iter()
-                    .map(|player| *self.completed_games.get(&(*player, mode)).unwrap_or(&0))
-                    .collect::<Vec<_>>();
-                let (next_winners, next_losers) = crate::rating::team_update_with_completed(
-                    &winner_ratings,
-                    &loser_ratings,
-                    &winner_completed,
-                    &loser_completed,
-                    policy,
-                );
-                for (player, rating) in winners.iter().zip(next_winners) {
-                    self.ratings.insert((*player, mode), rating);
-                }
-                for (player, rating) in losers.iter().zip(next_losers) {
-                    self.ratings.insert((*player, mode), rating);
-                }
-            }
-            QueueMode::FreeForAll => {
-                let players: Vec<_> = proposal.teams.iter().flatten().copied().collect();
-                let current: Vec<_> = players
-                    .iter()
-                    .map(|p| *self.ratings.get(&(*p, mode)).unwrap_or(&1000))
-                    .collect();
-                let ordered_ranks: Vec<_> = players.iter().map(|p| ranks[p]).collect();
-                for (player, rating) in players.into_iter().zip(crate::rating::free_for_all(
-                    &current,
-                    &ordered_ranks,
-                    policy,
-                )) {
-                    self.ratings.insert((player, mode), rating);
-                }
-            }
-        }
-        for player in roster {
-            *self.completed_games.entry((player, mode)).or_default() += 1;
-            let completed_since = self
-                .completed_since_credit_recovery
-                .entry(player)
-                .or_default();
-            let previous_score = self.credit.get(&player).copied().unwrap_or(100);
-            let outcome = crate::credit::apply(
-                previous_score,
-                self.recent_credit_violations
-                    .get(&player)
-                    .copied()
-                    .unwrap_or(0),
-                *completed_since,
-                crate::credit::CreditCause::CompletedMatch,
-                crate::credit::CreditPolicy::default(),
-            );
-            self.credit.insert(player, outcome.score);
-            if outcome.score > previous_score {
-                *completed_since = 0;
-            } else {
-                *completed_since = completed_since.saturating_add(1);
-            }
-            self.player_match.remove(&player);
-            self.pending_profile_saves
-                .push((player, self.current_profile(player)));
-        }
-        let finished_parties = proposal.parties.values().copied().collect::<BTreeSet<_>>();
-        for party_id in &finished_parties {
-            if let Some(party) = self.parties.get_mut(party_id) {
-                party.state = PartyState::Idle;
-                party.revision = party.revision.saturating_add(1);
-            }
-        }
-        for party_id in finished_parties {
-            if let Some(party) = self.parties.get(&party_id) {
-                self.emit_party(party);
-            }
-        }
-        crate::placement::release(&mut self.registry, server_id, match_id)
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
-        self.launches.remove(&match_id);
-        self.launch_deadlines.remove(&match_id);
-        self.proposal_tickets.remove(&proposal_id);
-        self.proposals.remove(&proposal_id);
-        tracing::info!(%match_id, %server_id, ?mode, "match result committed");
-        Ok(())
-    }
-}
-fn proposal_mode(proposal: &Proposal) -> QueueMode {
-    if proposal.teams.len() == 8 {
-        QueueMode::FreeForAll
-    } else if proposal.teams.iter().map(Vec::len).sum::<usize>() == 10 {
-        QueueMode::FiveVsFive
-    } else {
-        QueueMode::OneVsOne
-    }
-}
+#[cfg(test)]
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1732,10 +218,11 @@ fn now_ms() -> u64 {
         .as_millis()
         .min(u64::MAX as u128) as u64
 }
+const UNSUPPORTED_API: &str = "unsupported API major version";
 fn check_api(api: Option<&pb::ApiVersion>) -> Result<(), Status> {
     match api {
         Some(v) if v.major == 1 => Ok(()),
-        _ => Err(Status::failed_precondition("unsupported API major version")),
+        _ => Err(Status::failed_precondition(UNSUPPORTED_API)),
     }
 }
 
@@ -1807,6 +294,25 @@ impl ServerTokenValidator for DevelopmentTokenValidator {
         }
     }
 }
+/// Accounts without sign-up: the game client creates a long random secret once and keeps it.
+/// The player ID is derived from the secret, so knowing an ID does not reveal the secret.
+pub struct DeviceTokenValidator;
+impl TokenValidator for DeviceTokenValidator {
+    fn validate(&self, token: &str) -> Result<PlayerId, Status> {
+        let random = token.bytes().collect::<BTreeSet<_>>().len() >= 8;
+        if !(32..=256).contains(&token.len()) || !random {
+            return Err(Status::unauthenticated(
+                "the device secret must be 32 to 256 random characters",
+            ));
+        }
+        let digest = crate::sha256::digest(format!("erps-player-v1:{token}").as_bytes());
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        Ok(PlayerId::from_uuid(
+            uuid::Builder::from_random_bytes(id).into_uuid(),
+        ))
+    }
+}
 pub struct StaticTokenValidator {
     identities: BTreeMap<String, PlayerId>,
 }
@@ -1815,7 +321,11 @@ pub struct StaticServerTokenValidator {
 }
 impl StaticServerTokenValidator {
     pub fn from_json_file(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
-        let encoded: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(path)?)?;
+        Self::from_json(&std::fs::read_to_string(path)?)
+    }
+    /// `{ "token": "UUID", ... }`
+    pub fn from_json(text: &str) -> anyhow::Result<Self> {
+        let encoded: BTreeMap<String, String> = serde_json::from_str(text)?;
         let identities = encoded
             .into_iter()
             .map(|(token, server)| Ok((token, ServerId::from_str(&server)?)))
@@ -1833,7 +343,11 @@ impl ServerTokenValidator for StaticServerTokenValidator {
 }
 impl StaticTokenValidator {
     pub fn from_json_file(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
-        let encoded: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(path)?)?;
+        Self::from_json(&std::fs::read_to_string(path)?)
+    }
+    /// `{ "token": "UUID", ... }`
+    pub fn from_json(text: &str) -> anyhow::Result<Self> {
+        let encoded: BTreeMap<String, String> = serde_json::from_str(text)?;
         let identities = encoded
             .into_iter()
             .map(|(token, player)| Ok((token, PlayerId::from_str(&player)?)))
@@ -1909,34 +423,7 @@ impl MatchmakingService for MatchmakingGrpc {
         let value = self
             .core
             .call(move |s| {
-                let token = uuid::Uuid::new_v4().simple().to_string();
-                s.sessions.insert(token.clone(), player);
-                if s.offline.remove(&player) || s.disconnect_deadlines.remove(&player).is_some() {
-                    s.metrics.reconnects.add(1);
-                }
-                s.current_session.insert(player, token.clone());
-                s.credit.insert(player, profile.credit);
-                s.recent_credit_violations
-                    .insert(player, profile.recent_credit_violations);
-                if profile.credit < s.config.minimum_credit {
-                    let suspension_deadline = now_ms().saturating_add(
-                        s.config
-                            .credit_suspension_base_seconds
-                            .saturating_mul(u64::from(profile.recent_credit_violations.max(1)))
-                            .saturating_mul(1000),
-                    );
-                    s.credit_suspended_until
-                        .entry(player)
-                        .or_insert(suspension_deadline);
-                }
-                for (mode, rating) in profile.ratings {
-                    s.ratings.insert((player, mode), rating);
-                }
-                for (mode, completed) in profile.completed_matches {
-                    s.completed_games.insert((player, mode), completed);
-                }
-                let (events, _) = broadcast::channel(s.config.event_queue_capacity);
-                s.events.insert(player, events);
+                let token = s.open_session(player, profile);
                 Ok(pb::ConnectResponse {
                     session_token: token,
                     player_id: player.to_string(),
@@ -1969,9 +456,9 @@ impl MatchmakingService for MatchmakingGrpc {
                 party.id = PartyId::from_uuid(s.next_uuid(1));
                 let id = party.id;
                 let rev = party.revision;
-                s.emit_party(&party);
                 s.parties.insert(id, party);
                 s.player_party.insert(player, id);
+                s.emit_party(id);
                 Ok(s.remember(player, rid, ok(id, rev)))
             })
             .await?;
@@ -1986,7 +473,7 @@ impl MatchmakingService for MatchmakingGrpc {
             .core
             .call(move |s| {
                 let (player, _) = s.meta(req.meta.as_ref())?;
-                let id = s.party_for(&req.party_id)?;
+                let id = parse_party(&req.party_id)?;
                 let p = s
                     .parties
                     .get(&id)
@@ -1997,14 +484,13 @@ impl MatchmakingService for MatchmakingGrpc {
                 if p.revision != req.revision {
                     return Err(Status::aborted("party revision conflict"));
                 }
-                if p.state != PartyState::Idle {
-                    return Err(Status::failed_precondition("party is frozen"));
-                }
+                p.joinable().map_err(party_status)?;
                 let ttl = req.ttl_seconds.clamp(1, 3600) as u64 * 1000;
-                let token = s.invites.create(id, now_ms(), ttl, req.uses.clamp(1, 100));
+                let now = s.now_ms();
+                let token = s.invites.create(id, now, ttl, req.uses.clamp(1, 100));
                 Ok(pb::InviteResponse {
                     token,
-                    expires_at_ms: (now_ms() + ttl) as i64,
+                    expires_at_ms: (now + ttl) as i64,
                 })
             })
             .await?;
@@ -2025,20 +511,20 @@ impl MatchmakingService for MatchmakingGrpc {
                 if s.player_party.contains_key(&player) {
                     return Err(Status::already_exists("player already belongs to a party"));
                 }
+                let now = s.now_ms();
                 let id = s
                     .invites
-                    .consume(&req.invite_token, now_ms())
+                    .peek(&req.invite_token, now)
                     .ok_or_else(|| Status::not_found("invite expired or exhausted"))?;
-                let (rev, cloned) = {
-                    let p = s
-                        .parties
-                        .get_mut(&id)
-                        .ok_or_else(|| Status::not_found("party"))?;
-                    p.join(player).map_err(party_status)?;
-                    (p.revision, p.clone())
-                };
+                let p = s
+                    .parties
+                    .get_mut(&id)
+                    .ok_or_else(|| Status::not_found("party"))?;
+                p.join(player).map_err(party_status)?;
+                let rev = p.revision;
+                s.invites.consume(&req.invite_token, now);
                 s.player_party.insert(player, id);
-                s.emit_party(&cloned);
+                s.emit_party(id);
                 Ok(s.remember(player, rid, ok(id, rev)))
             })
             .await?;
@@ -2056,24 +542,18 @@ impl MatchmakingService for MatchmakingGrpc {
                 if let Some(v) = s.cached(player, &rid) {
                     return Ok(v);
                 }
-                let id = s.party_for(&req.party_id)?;
-                let (empty, rev, cloned) = {
-                    let p = s
-                        .parties
-                        .get_mut(&id)
-                        .ok_or_else(|| Status::not_found("party"))?;
-                    if p.revision != req.revision {
-                        return Err(Status::aborted("party revision conflict"));
-                    }
-                    let empty = p.leave(player).map_err(party_status)?;
-                    (empty, p.revision, p.clone())
-                };
-                s.player_party.remove(&player);
-                if empty {
-                    s.parties.remove(&id);
-                } else {
-                    s.emit_party(&cloned);
+                let id = parse_party(&req.party_id)?;
+                let p = s
+                    .parties
+                    .get(&id)
+                    .ok_or_else(|| Status::not_found("party"))?;
+                if s.player_party.get(&player) != Some(&id) {
+                    return Err(party_status(PartyError::NotAMember));
                 }
+                if p.revision != req.revision {
+                    return Err(Status::aborted("party revision conflict"));
+                }
+                let (_, rev) = s.leave_party(player).map_err(party_status)?;
                 Ok(s.remember(player, rid, ok(id, rev)))
             })
             .await?;
@@ -2091,19 +571,18 @@ impl MatchmakingService for MatchmakingGrpc {
                 if let Some(v) = s.cached(player, &rid) {
                     return Ok(v);
                 }
-                let id = s.party_for(&req.party_id)?;
+                let id = parse_party(&req.party_id)?;
                 let target = PlayerId::from_str(&req.player_id)
                     .map_err(|_| Status::invalid_argument("invalid player_id"))?;
-                let (rev, cloned) = {
-                    let p = s
-                        .parties
-                        .get_mut(&id)
-                        .ok_or_else(|| Status::not_found("party"))?;
-                    p.kick(player, req.revision, target).map_err(party_status)?;
-                    (p.revision, p.clone())
-                };
+                let p = s
+                    .parties
+                    .get_mut(&id)
+                    .ok_or_else(|| Status::not_found("party"))?;
+                p.kick(player, req.revision, target).map_err(party_status)?;
+                let rev = p.revision;
                 s.player_party.remove(&target);
-                s.emit_party(&cloned);
+                s.emit_party(id);
+                s.emit_state(target);
                 Ok(s.remember(player, rid, ok(id, rev)))
             })
             .await?;
@@ -2121,17 +600,15 @@ impl MatchmakingService for MatchmakingGrpc {
                 if let Some(v) = s.cached(player, &rid) {
                     return Ok(v);
                 }
-                let id = s.party_for(&req.party_id)?;
-                let (rev, cloned) = {
-                    let p = s
-                        .parties
-                        .get_mut(&id)
-                        .ok_or_else(|| Status::not_found("party"))?;
-                    p.rename(player, req.revision, &req.name)
-                        .map_err(party_status)?;
-                    (p.revision, p.clone())
-                };
-                s.emit_party(&cloned);
+                let id = parse_party(&req.party_id)?;
+                let p = s
+                    .parties
+                    .get_mut(&id)
+                    .ok_or_else(|| Status::not_found("party"))?;
+                p.rename(player, req.revision, &req.name)
+                    .map_err(party_status)?;
+                let rev = p.revision;
+                s.emit_party(id);
                 Ok(s.remember(player, rid, ok(id, rev)))
             })
             .await?;
@@ -2149,29 +626,31 @@ impl MatchmakingService for MatchmakingGrpc {
                 if let Some(v) = s.cached(player, &rid) {
                     return Ok(v);
                 }
-                let id = s.party_for(&req.party_id)?;
+                let id = parse_party(&req.party_id)?;
                 let m = mode(req.mode)?;
                 let eligibility = s
                     .parties
                     .get(&id)
                     .ok_or_else(|| Status::not_found("party"))?;
                 if eligibility.members.iter().any(|member| {
-                    s.offline.contains(member)
-                        || !s.sessions.values().any(|online| online == member)
+                    s.offline.contains(member) || !s.player_sessions.contains_key(member)
                 }) {
                     return Err(Status::failed_precondition(
                         "all party members must be online",
                     ));
                 }
-                let eligibility_checked_at = now_ms();
                 if eligibility.members.iter().any(|member| {
-                    credit_suspension_active(
-                        s.credit.get(member).copied().unwrap_or(100),
-                        s.config.minimum_credit,
-                        s.credit_suspended_until.get(member).copied(),
-                        eligibility_checked_at,
-                    )
+                    s.player_match.contains_key(member) || s.player_proposal.contains_key(member)
                 }) {
+                    return Err(Status::failed_precondition(
+                        "a party member is still in a match",
+                    ));
+                }
+                if eligibility
+                    .members
+                    .iter()
+                    .any(|member| s.suspended(*member))
+                {
                     return Err(Status::failed_precondition(
                         "party contains a credit-suspended player",
                     ));
@@ -2179,7 +658,7 @@ impl MatchmakingService for MatchmakingGrpc {
                 let member_ratings: Vec<_> = eligibility
                     .members
                     .iter()
-                    .map(|member| *s.ratings.get(&(*member, m)).unwrap_or(&1000))
+                    .map(|member| s.rating(*member, m))
                     .collect();
                 if i64::from(*member_ratings.iter().max().unwrap_or(&1000))
                     - i64::from(*member_ratings.iter().min().unwrap_or(&1000))
@@ -2189,42 +668,44 @@ impl MatchmakingService for MatchmakingGrpc {
                         "party rating spread exceeds configured maximum",
                     ));
                 }
-                if req.allowed_regions.is_empty()
-                    || req
-                        .allowed_regions
+                let mut regions = req.allowed_regions;
+                regions.sort();
+                regions.dedup();
+                if !(1..=16).contains(&regions.len())
+                    || regions
                         .iter()
-                        .any(|region| region.trim().is_empty())
+                        .any(|region| region.trim().is_empty() || region.len() > 64)
                 {
                     return Err(Status::invalid_argument(
                         "at least one valid allowed region is required",
                     ));
                 }
-                let (rev, cloned) = {
-                    let p = s
-                        .parties
-                        .get_mut(&id)
-                        .ok_or_else(|| Status::not_found("party"))?;
-                    if p.leader != player {
-                        return Err(Status::permission_denied("leader required"));
-                    }
-                    if p.revision != req.revision {
-                        return Err(Status::aborted("party revision conflict"));
-                    }
-                    p.validate_enqueue(m).map_err(party_status)?;
-                    p.state = PartyState::Queued;
-                    p.revision += 1;
-                    (p.revision, p.clone())
-                };
+                let p = s
+                    .parties
+                    .get_mut(&id)
+                    .ok_or_else(|| Status::not_found("party"))?;
+                if p.leader != player {
+                    return Err(Status::permission_denied("leader required"));
+                }
+                if p.revision != req.revision {
+                    return Err(Status::aborted("party revision conflict"));
+                }
+                p.validate_enqueue(m).map_err(party_status)?;
+                p.state = PartyState::Queued;
+                p.revision += 1;
+                let rev = p.revision;
                 let ticket = TicketRecord {
                     id: TicketId::from_uuid(s.next_uuid(2)),
                     mode: m,
-                    regions: req.allowed_regions,
+                    regions,
                     enqueued_at: s.logical_clock,
-                    queued_since_ms: now_ms(),
+                    queued_since_ms: s.now_ms(),
+                    no_bots: req.no_bots,
                 };
                 let tid = ticket.id;
                 s.tickets.insert(id, ticket);
-                s.emit_party(&cloned);
+                s.match_again = true;
+                s.emit_party(id);
                 Ok(s.remember(player, rid, ok(tid, rev)))
             })
             .await?;
@@ -2242,24 +723,23 @@ impl MatchmakingService for MatchmakingGrpc {
                 if let Some(v) = s.cached(player, &rid) {
                     return Ok(v);
                 }
-                let id = s.party_for(&req.party_id)?;
-                let (rev, cloned) = {
-                    let p = s
-                        .parties
-                        .get_mut(&id)
-                        .ok_or_else(|| Status::not_found("party"))?;
-                    if p.leader != player {
-                        return Err(Status::permission_denied("leader required"));
-                    }
-                    if p.revision != req.revision {
-                        return Err(Status::aborted("party revision conflict"));
-                    }
-                    p.state = PartyState::Idle;
-                    p.revision += 1;
-                    (p.revision, p.clone())
-                };
-                s.tickets.remove(&id);
-                s.emit_party(&cloned);
+                let id = parse_party(&req.party_id)?;
+                let p = s
+                    .parties
+                    .get(&id)
+                    .ok_or_else(|| Status::not_found("party"))?;
+                // Any member may stop the search; only the leader may start it.
+                if !p.members.contains(&player) {
+                    return Err(Status::permission_denied("party member required"));
+                }
+                if p.revision != req.revision {
+                    return Err(Status::aborted("party revision conflict"));
+                }
+                if p.state != PartyState::Queued {
+                    return Err(Status::failed_precondition("party is not queued"));
+                }
+                s.leave_queue(id);
+                let rev = s.parties[&id].revision;
                 Ok(s.remember(player, rid, ok(id, rev)))
             })
             .await?;
@@ -2304,19 +784,15 @@ impl MatchmakingService for MatchmakingGrpc {
         let req = request.into_inner();
         check_api(req.api.as_ref())?;
         let token = req.session_token.clone();
-        let (player, rx) = self
+        let (player, (first, rx)) = self
             .core
             .call(move |s| {
                 let player = s.player(&req.session_token)?;
-                let rx = s
-                    .events
-                    .get(&player)
-                    .map(|v| v.subscribe())
-                    .ok_or_else(|| Status::not_found("event channel"))?;
-                Ok((player, rx))
+                Ok((player, s.watch(player)))
             })
             .await?;
         let stream = DisconnectAwareEvents {
+            first,
             inner: BroadcastStream::new(rx),
             core: self.core.clone(),
             player,
@@ -2337,45 +813,7 @@ async fn proposal_response(
         }
         let proposal_id = ProposalId::from_str(&req.proposal_id)
             .map_err(|_| Status::invalid_argument("proposal_id"))?;
-        if s.player_proposal.get(&player) != Some(&proposal_id) {
-            return Err(Status::failed_precondition("stale proposal"));
-        }
-        let state = s
-            .proposals
-            .get_mut(&proposal_id)
-            .ok_or_else(|| Status::not_found("proposal"))?
-            .respond(proposal_id, player, accepted)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
-        if accepted {
-            s.metrics.ready_accepts.add(1);
-        }
-        if state == ProposalState::Cancelled {
-            s.cancel_proposal(proposal_id, false);
-        }
-        if state == ProposalState::AwaitingPlacement {
-            if let Some(proposal) = s.proposals.get(&proposal_id) {
-                let created_at = proposal
-                    .deadline
-                    .saturating_sub(s.config.ready_timeout_seconds * 1000);
-                s.metrics
-                    .ready_check_us
-                    .observe(now_ms().saturating_sub(created_at).saturating_mul(1000));
-            }
-            let placement_started = std::time::Instant::now();
-            match s.launch(proposal_id) {
-                Ok(_) => {}
-                Err(status) if status.code() == tonic::Code::Unavailable => {
-                    s.placement_waiting.insert(
-                        proposal_id,
-                        now_ms().saturating_add(s.config.placement_timeout_seconds * 1000),
-                    );
-                }
-                Err(status) => return Err(status),
-            }
-            s.metrics
-                .placement_us
-                .observe(placement_started.elapsed().as_micros() as u64);
-        }
+        s.respond(player, proposal_id, accepted)?;
         let result = pb::OperationResult {
             accepted: true,
             code: if accepted { "ACCEPTED" } else { "REJECTED" }.into(),
@@ -2475,7 +913,7 @@ impl GameServerService for GameServerGrpc {
                     max_instances: u16::try_from(req.max_instances)
                         .map_err(|_| Status::invalid_argument("max_instances"))?,
                     mode_costs: costs,
-                    last_heartbeat: now_ms(),
+                    last_heartbeat: s.now_ms(),
                     health: Health::Healthy,
                     failures: 0,
                     instances,
@@ -2504,6 +942,8 @@ impl GameServerService for GameServerGrpc {
                 // Registration starts a new control-session handshake. Never leave the previous
                 // generation's sender eligible to receive launches during this gap.
                 s.controls.remove(&id);
+                s.recover_matches(id);
+                s.match_again = true;
                 Ok(pb::RegisterServerResponse {
                     accepted: true,
                     code: "OK".into(),
@@ -2540,10 +980,21 @@ impl GameServerService for GameServerGrpc {
                         )
                     })
                     .await;
-                if let Err(e) = result {
-                    let _ = tx.send(Err(e)).await;
-                    break;
+                let Err(error) = result else {
+                    continue;
+                };
+                // One bad message about one match must not cut off a server that runs others.
+                let about_one_match = matches!(
+                    error.code(),
+                    tonic::Code::NotFound | tonic::Code::InvalidArgument
+                ) || error.code() == tonic::Code::FailedPrecondition
+                    && error.message() != UNSUPPORTED_API;
+                if about_one_match {
+                    tracing::warn!(%error, "game server message ignored");
+                    continue;
                 }
+                let _ = tx.send(Err(error)).await;
+                break;
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
@@ -2596,9 +1047,12 @@ impl GameServerService for GameServerGrpc {
                         return Err(Status::invalid_argument("duplicate instance match_id"));
                     }
                 }
+                let reported = instances.keys().copied().collect();
                 s.registry
                     .reconcile(id, ServerGeneration(req.generation), instances)
                     .map_err(|e| Status::failed_precondition(e.to_string()))?;
+                s.recover_matches(id);
+                s.lose_unreported(id, &reported);
                 for ready in recoverable {
                     let match_id = MatchId::from_str(&ready.match_id)
                         .map_err(|_| Status::invalid_argument("match_id"))?;
@@ -2618,6 +1072,59 @@ impl GameServerService for GameServerGrpc {
             .await?;
         Ok(Response::new(value))
     }
+    async fn publish_match(
+        &self,
+        request: Request<pb::PublishMatchRequest>,
+    ) -> Result<Response<pb::OperationResult>, Status> {
+        let req = request.into_inner();
+        check_api(req.api.as_ref())?;
+        let server = parse_server(&req.server_id)?;
+        self.validator.validate(&req.auth_token, server)?;
+        let match_id =
+            MatchId::from_str(&req.match_id).map_err(|_| Status::invalid_argument("match_id"))?;
+        let mut tokens = BTreeMap::new();
+        for access in req.players {
+            let player = PlayerId::from_str(&access.player_id)
+                .map_err(|_| Status::invalid_argument("player_id"))?;
+            if tokens.insert(player, access.connection_token).is_some() {
+                return Err(Status::invalid_argument("duplicate player_id"));
+            }
+        }
+        self.core
+            .call(move |s| {
+                s.current_server(server, req.generation)?;
+                s.publish_match(server, match_id, req.endpoint, tokens)?;
+                Ok(ok(match_id, 0))
+            })
+            .await
+            .map(Response::new)
+    }
+    async fn report_match(
+        &self,
+        request: Request<pb::MatchReport>,
+    ) -> Result<Response<pb::OperationResult>, Status> {
+        let req = request.into_inner();
+        check_api(req.api.as_ref())?;
+        let server = parse_server(&req.server_id)?;
+        self.validator.validate(&req.auth_token, server)?;
+        self.core
+            .call(move |s| {
+                s.current_server(server, req.generation)?;
+                let mut result = ok(&req.match_id, 0);
+                if !s.report_match(server, req)? {
+                    result.code = "ALREADY_SETTLED".into();
+                }
+                Ok(result)
+            })
+            .await
+            .map(Response::new)
+    }
+}
+fn parse_party(id: &str) -> Result<PartyId, Status> {
+    PartyId::from_str(id).map_err(|_| Status::invalid_argument("invalid party_id"))
+}
+fn parse_server(id: &str) -> Result<ServerId, Status> {
+    ServerId::from_str(id).map_err(|_| Status::invalid_argument("server_id"))
 }
 fn parse_instance(v: &str) -> Result<InstanceState, Status> {
     match v.to_ascii_lowercase().as_str() {
@@ -2638,6 +1145,7 @@ fn valid_reported_instance_transition(previous: InstanceState, next: InstanceSta
             (InstanceState::Reserved, InstanceState::Accepted)
                 | (InstanceState::Accepted, InstanceState::Ready)
                 | (InstanceState::Ready, InstanceState::Running)
+                | (InstanceState::ServerLost, InstanceState::Running)
         )
 }
 
@@ -2808,7 +1316,11 @@ pub async fn serve_with_validators(
     }
     let drain_mode = config.drain_mode;
     let grace = std::time::Duration::from_secs(config.graceful_shutdown_seconds);
-    let core = CoreHandle::spawn(config);
+    let profiles: Arc<dyn PlayerProfileProvider> = match &config.state_path {
+        Some(path) => Arc::new(crate::store::FileStore::open(path)?),
+        None => Arc::new(MemoryProfileProvider::default()),
+    };
+    let core = CoreHandle::spawn_epoch(config, profiles, crate::clock::Clock::system().now_ms());
     let matchmaking = pb::matchmaking_service_server::MatchmakingServiceServer::new(
         MatchmakingGrpc::with_validator(core.clone(), validator),
     );
@@ -2856,6 +1368,8 @@ pub async fn serve_with_validators(
     Ok(())
 }
 
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod paced_rating_test;
 
@@ -3454,6 +1968,7 @@ mod tests {
             revision: party.revision,
             mode: pb::QueueMode::OneVOne as i32,
             allowed_regions: vec!["tw".into()],
+            no_bots: false,
         };
         let first = service
             .enqueue(Request::new(request.clone()))
@@ -3512,6 +2027,7 @@ mod tests {
                     revision: party.revision,
                     mode: pb::QueueMode::OneVOne as i32,
                     allowed_regions: vec!["tw".into()],
+                    no_bots: false,
                 }))
                 .await
                 .unwrap()
@@ -3522,7 +2038,7 @@ mod tests {
     }
     #[test]
     fn drain_mode_rejects_mutations() {
-        let state = AuthorityState::new(
+        let mut state = AuthorityState::new(
             ErpsConfig {
                 drain_mode: true,
                 ..Default::default()
@@ -3591,6 +2107,7 @@ mod tests {
                     regions: vec!["tw".into()],
                     enqueued_at: 7,
                     queued_since_ms: 7,
+                    no_bots: false,
                 },
             );
             state.parties.insert(party_id, party);
@@ -3946,6 +2463,7 @@ mod tests {
                         regions: vec!["tw".into(), "us".into()],
                         enqueued_at: 0,
                         queued_since_ms: 0,
+                        no_bots: false,
                     },
                 ),
                 (
@@ -3956,6 +2474,7 @@ mod tests {
                         regions: vec!["tw".into()],
                         enqueued_at: 0,
                         queued_since_ms: 0,
+                        no_bots: false,
                     },
                 ),
             ],
@@ -4048,6 +2567,7 @@ mod tests {
                     regions: vec!["tw".into()],
                     enqueued_at: 1,
                     queued_since_ms: 1,
+                    no_bots: false,
                 },
             );
         }
@@ -4074,6 +2594,7 @@ mod tests {
                 regions: vec!["tw".into()],
                 enqueued_at: 1,
                 queued_since_ms: 1,
+                no_bots: false,
             },
         );
         state.parties.get_mut(&party_id).unwrap().state = PartyState::Queued;

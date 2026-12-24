@@ -8,8 +8,12 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+pub const MAX_PARTY_SIZE: usize = 5;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PartyError {
+    #[error("player is not in this party")]
+    NotAMember,
     #[error("invalid party name")]
     InvalidName,
     #[error("leader required")]
@@ -58,8 +62,22 @@ impl Party {
         if revision != self.revision {
             return Err(PartyError::RevisionConflict);
         }
-        if self.state != PartyState::Idle {
-            return Err(PartyError::Frozen);
+        self.unfrozen()
+    }
+    /// Members may only change while the party is not queued or playing. After a failed ready
+    /// check it is `NotReady`, which is as free as `Idle`.
+    fn unfrozen(&self) -> Result<(), PartyError> {
+        if matches!(self.state, PartyState::Idle | PartyState::NotReady) {
+            Ok(())
+        } else {
+            Err(PartyError::Frozen)
+        }
+    }
+    /// Whether another player could join right now.
+    pub fn joinable(&self) -> Result<(), PartyError> {
+        self.unfrozen()?;
+        if self.members.len() >= MAX_PARTY_SIZE {
+            return Err(PartyError::InvalidSize);
         }
         Ok(())
     }
@@ -70,10 +88,9 @@ impl Party {
         Ok(())
     }
     pub fn join(&mut self, player: PlayerId) -> Result<(), PartyError> {
-        if self.state != PartyState::Idle {
-            return Err(PartyError::Frozen);
-        }
+        self.unfrozen()?;
         if !self.members.contains(&player) {
+            self.joinable()?;
             self.members.push(player);
             self.members.sort();
             self.revision += 1;
@@ -90,14 +107,18 @@ impl Party {
         if player == self.leader {
             return Err(PartyError::LeaderRequired);
         }
+        if !self.members.contains(&player) {
+            return Err(PartyError::NotAMember);
+        }
         self.members.retain(|id| *id != player);
         self.revision += 1;
         Ok(())
     }
     pub fn leave(&mut self, player: PlayerId) -> Result<bool, PartyError> {
-        if self.state != PartyState::Idle {
-            return Err(PartyError::Frozen);
+        if !self.members.contains(&player) {
+            return Err(PartyError::NotAMember);
         }
+        self.unfrozen()?;
         self.members.retain(|id| *id != player);
         self.revision += 1;
         if player == self.leader {
@@ -175,6 +196,23 @@ impl InviteStore {
             },
         );
         token
+    }
+    /// The party behind a usable token, without using it up.
+    pub fn peek(&self, token: &str, now: u64) -> Option<PartyId> {
+        let invite = self.tokens.get(token)?;
+        (now <= invite.expires_at && invite.remaining_uses > 0).then_some(invite.party)
+    }
+    /// Forgets invites nobody can use any more.
+    pub fn purge(&mut self, now: u64, exists: impl Fn(PartyId) -> bool) {
+        self.tokens.retain(|_, invite| {
+            now <= invite.expires_at && invite.remaining_uses > 0 && exists(invite.party)
+        });
+    }
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
     }
     pub fn consume(&mut self, token: &str, now: u64) -> Option<PartyId> {
         let invite = self.tokens.get_mut(token)?;

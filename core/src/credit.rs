@@ -4,6 +4,7 @@
 pub struct CreditPolicy {
     pub reject_penalty: u8,
     pub timeout_penalty: u8,
+    pub leave_penalty: u8,
     pub minimum: u8,
     pub recovery_matches: u32,
 }
@@ -12,6 +13,7 @@ impl Default for CreditPolicy {
         Self {
             reject_penalty: 2,
             timeout_penalty: 5,
+            leave_penalty: 10,
             minimum: 60,
             recovery_matches: 3,
         }
@@ -23,6 +25,8 @@ pub enum CreditCause {
     TimedOut,
     InfrastructureFailure,
     CompletedMatch,
+    /// Left a running match for good.
+    Left,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreditOutcome {
@@ -41,13 +45,17 @@ pub fn apply(
     let score = match cause {
         CreditCause::Rejected => score.saturating_sub(p.reject_penalty),
         CreditCause::TimedOut => score.saturating_sub(p.timeout_penalty),
+        CreditCause::Left => score.saturating_sub(p.leave_penalty),
         CreditCause::InfrastructureFailure => score,
         CreditCause::CompletedMatch if completed_since_recovery + 1 >= p.recovery_matches => {
             score.saturating_add(1).min(100)
         }
         CreditCause::CompletedMatch => score,
     };
-    let violation = matches!(cause, CreditCause::Rejected | CreditCause::TimedOut);
+    let violation = matches!(
+        cause,
+        CreditCause::Rejected | CreditCause::TimedOut | CreditCause::Left
+    );
     CreditOutcome {
         score,
         eligible: score >= p.minimum,

@@ -3,10 +3,16 @@
 //! Typed ERPS client. Generated tonic types are kept behind this API.
 
 use erps_proto::v1::{self as pb, matchmaking_service_client::MatchmakingServiceClient};
-use std::{pin::Pin, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use thiserror::Error;
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+
+pub mod host;
 
 pub const API_MAJOR: u32 = 1;
 pub const API_MINOR: u32 = 0;
@@ -73,7 +79,7 @@ impl ConnectOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum QueueMode {
     OneVsOne,
     FiveVsFive,
@@ -114,6 +120,45 @@ pub struct State {
     pub ticket_id: Option<String>,
     pub proposal_id: Option<String>,
     pub match_id: Option<String>,
+    /// How to join the running match, also after a restart of the game.
+    pub current_match: Option<Match>,
+    pub queued_since_ms: Option<i64>,
+}
+/// A computer player; `level` starts at 1 (weakest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bot {
+    pub level: u32,
+    pub rating: i32,
+}
+impl From<pb::Bot> for Bot {
+    fn from(bot: pb::Bot) -> Self {
+        Self {
+            level: bot.level,
+            rating: bot.rating,
+        }
+    }
+}
+/// A match the player can join. The token is a secret of this player.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Match {
+    pub match_id: String,
+    pub mode: QueueMode,
+    pub teams: Vec<Vec<String>>,
+    /// Computer players per team.
+    pub bots: Vec<Vec<Bot>>,
+    pub endpoint: String,
+    pub connection_token: String,
+}
+impl std::fmt::Debug for Match {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Match")
+            .field("match_id", &self.match_id)
+            .field("mode", &self.mode)
+            .field("teams", &self.teams)
+            .field("bots", &self.bots)
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Party {
@@ -149,6 +194,7 @@ pub enum Event {
         match_id: String,
         mode: QueueMode,
         teams: Vec<Vec<String>>,
+        bots: Vec<Vec<Bot>>,
         endpoint: String,
         connection_token: String,
     },
@@ -170,21 +216,17 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<Event, Error>> + Send + 
 pub struct Client {
     options: ConnectOptions,
     rpc: MatchmakingServiceClient<Channel>,
-    session_token: Option<String>,
+    /// Shared by clones: when the event stream reconnects, commands use the new session.
+    session_token: Arc<Mutex<Option<String>>>,
     player_id: Option<String>,
 }
 impl Client {
     pub async fn connect(options: ConnectOptions) -> Result<Self, Error> {
-        let mut endpoint = Endpoint::from_shared(options.endpoint.clone())?
-            .connect_timeout(options.connect_timeout);
-        if let Some(domain) = &options.tls_domain {
-            endpoint = endpoint.tls_config(tls_config(domain, options.tls_ca_pem.as_deref()))?;
-        }
-        let rpc = MatchmakingServiceClient::new(endpoint.connect().await?);
+        let rpc = MatchmakingServiceClient::new(channel(&options).await?);
         let mut client = Self {
             options,
             rpc,
-            session_token: None,
+            session_token: Arc::default(),
             player_id: None,
         };
         client.open_session().await?;
@@ -199,12 +241,22 @@ impl Client {
             })
             .await?
             .into_inner();
-        self.session_token = Some(response.session_token);
+        self.set_token(Some(response.session_token));
         self.player_id = Some(response.player_id);
         Ok(())
     }
     fn token(&self) -> Result<String, Error> {
-        self.session_token.clone().ok_or(Error::NotConnected)
+        self.session_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(Error::NotConnected)
+    }
+    fn set_token(&self, token: Option<String>) {
+        *self
+            .session_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = token;
     }
     fn meta(&self) -> Result<pb::MutationMeta, Error> {
         Ok(pb::MutationMeta {
@@ -217,13 +269,7 @@ impl Client {
         self.player_id.as_deref()
     }
     pub async fn reconnect(&mut self) -> Result<State, Error> {
-        let mut endpoint = Endpoint::from_shared(self.options.endpoint.clone())?
-            .connect_timeout(self.options.connect_timeout);
-        if let Some(domain) = &self.options.tls_domain {
-            endpoint =
-                endpoint.tls_config(tls_config(domain, self.options.tls_ca_pem.as_deref()))?;
-        }
-        self.rpc = MatchmakingServiceClient::new(endpoint.connect().await?);
+        self.rpc = MatchmakingServiceClient::new(channel(&self.options).await?);
         // Re-authenticate to bind a fresh transport session to the same trusted player identity.
         // The authority keeps party/queue/proposal state during its disconnect grace window.
         self.open_session().await?;
@@ -336,6 +382,19 @@ impl Client {
         mode: QueueMode,
         regions: impl IntoIterator<Item = String>,
     ) -> Result<Operation, Error> {
+        self.enqueue_with(party_id, revision, mode, regions, true)
+            .await
+    }
+    /// Like [`Self::enqueue`]; without `allow_bots` the party waits for people however long
+    /// it takes.
+    pub async fn enqueue_with(
+        &mut self,
+        party_id: impl Into<String>,
+        revision: u64,
+        mode: QueueMode,
+        regions: impl IntoIterator<Item = String>,
+        allow_bots: bool,
+    ) -> Result<Operation, Error> {
         let meta = self.meta()?;
         operation(
             self.rpc
@@ -345,6 +404,7 @@ impl Client {
                     revision,
                     mode: mode.wire(),
                     allowed_regions: regions.into_iter().collect(),
+                    no_bots: !allow_bots,
                 })
                 .await?
                 .into_inner(),
@@ -458,11 +518,19 @@ impl Client {
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
     pub async fn shutdown(&mut self) {
-        self.session_token = None;
+        self.set_token(None);
         self.player_id = None;
     }
 }
 
+async fn channel(options: &ConnectOptions) -> Result<Channel, Error> {
+    let mut endpoint =
+        Endpoint::from_shared(options.endpoint.clone())?.connect_timeout(options.connect_timeout);
+    if let Some(domain) = &options.tls_domain {
+        endpoint = endpoint.tls_config(tls_config(domain, options.tls_ca_pem.as_deref()))?;
+    }
+    Ok(endpoint.connect().await?)
+}
 fn tls_config(domain: &str, ca_pem: Option<&[u8]>) -> ClientTlsConfig {
     let config = ClientTlsConfig::new()
         .with_enabled_roots()
@@ -493,18 +561,7 @@ fn operation(v: pb::OperationResult) -> Result<Operation, Error> {
     }
 }
 fn party(v: pb::PartyView) -> Party {
-    let player_details: Vec<_> = v
-        .members
-        .into_iter()
-        .map(|p| Player {
-            id: p.player_id,
-            rating: p.rating,
-            rating_one_v_one: p.rating_one_v_one,
-            rating_five_v_five: p.rating_five_v_five,
-            rating_free_for_all: p.rating_free_for_all,
-            credit: p.credit,
-        })
-        .collect();
+    let player_details: Vec<_> = v.members.into_iter().map(player).collect();
     Party {
         id: v.party_id,
         name: v.name,
@@ -531,7 +588,29 @@ fn state(v: pb::ClientState) -> State {
         ticket_id: nonempty(v.ticket_id),
         proposal_id: nonempty(v.proposal_id),
         match_id: nonempty(v.match_id),
+        current_match: v.current_match.and_then(match_info),
+        queued_since_ms: (v.queued_since_ms > 0).then_some(v.queued_since_ms),
     }
+}
+/// `None` for a mode this version does not know.
+fn match_info(v: pb::MatchEvent) -> Option<Match> {
+    let mode = QueueMode::from_wire(v.mode)?;
+    let (teams, bots) = v
+        .teams
+        .into_iter()
+        .map(|team| {
+            let bots = team.bots.into_iter().map(Bot::from).collect();
+            (team.player_ids, bots)
+        })
+        .unzip();
+    Some(Match {
+        match_id: v.match_id,
+        mode,
+        teams,
+        bots,
+        endpoint: v.endpoint,
+        connection_token: v.connection_token,
+    })
 }
 fn player(p: pb::PlayerView) -> Player {
     Player {
@@ -558,14 +637,17 @@ fn event(v: pb::ClientEvent) -> Result<Event, Error> {
                 proposal_id: id,
                 deadline_ms: v.deadline_ms,
             },
-            pb::client_event::Event::Matched(m) => Event::Matched {
-                match_id: m.match_id,
-                mode: QueueMode::from_wire(m.mode)
-                    .ok_or(Error::Protocol("matched event queue mode missing"))?,
-                teams: m.teams.into_iter().map(|team| team.player_ids).collect(),
-                endpoint: m.endpoint,
-                connection_token: m.connection_token,
-            },
+            pb::client_event::Event::Matched(m) => {
+                let m = match_info(m).ok_or(Error::Protocol("matched event queue mode missing"))?;
+                Event::Matched {
+                    match_id: m.match_id,
+                    mode: m.mode,
+                    teams: m.teams,
+                    bots: m.bots,
+                    endpoint: m.endpoint,
+                    connection_token: m.connection_token,
+                }
+            }
             pb::client_event::Event::ServerLostMatchId(id) => Event::ServerLost { match_id: id },
             pb::client_event::Event::State(s) => Event::State(state(s)),
             pb::client_event::Event::ProposalCancelled(cancelled) => Event::ProposalCancelled {
@@ -604,6 +686,7 @@ mod tests {
                 teams: vec![pb::Team {
                     team_index: 0,
                     player_ids: vec!["player".into()],
+                    bots: vec![],
                 }],
                 ..Default::default()
             })),

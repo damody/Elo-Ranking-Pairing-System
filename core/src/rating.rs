@@ -1,4 +1,5 @@
 use crate::components::QueueMode;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug)]
 pub struct RatingPolicy {
@@ -85,6 +86,50 @@ pub fn team_update_with_completed(
             .collect(),
     )
 }
+/// Whose rating decides how surprising a team result was for one player.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RatingBasis {
+    /// The player's own rating against the other team's average.
+    #[default]
+    Player,
+    /// The player's team average against the other team's average, bots included.
+    Team,
+}
+/// One team of a finished match.
+#[derive(Clone, Copy, Debug)]
+pub struct Side<'a> {
+    pub ratings: &'a [i32],
+    pub completed: &'a [u32],
+    pub bots: &'a [i32],
+}
+impl Side<'_> {
+    fn mean(&self) -> i32 {
+        let all: Vec<i32> = self.ratings.iter().chain(self.bots).copied().collect();
+        mean(&all)
+    }
+}
+/// Rating changes of `side` for a result of `score` (1 win, 0.5 draw, 0 loss).
+pub fn team_deltas(
+    side: Side,
+    other: Side,
+    score: f64,
+    basis: RatingBasis,
+    p: RatingPolicy,
+) -> Vec<i32> {
+    let (own, opponent) = (side.mean(), other.mean());
+    side.ratings
+        .iter()
+        .zip(side.completed)
+        .map(|(rating, completed)| {
+            let strength = match basis {
+                RatingBasis::Player => *rating,
+                RatingBasis::Team => own,
+            };
+            delta(strength, opponent, score, *completed, p)
+        })
+        .collect()
+}
 pub fn free_for_all(ratings: &[i32], ranks: &[u8], p: RatingPolicy) -> Vec<i32> {
     assert_eq!(ratings.len(), ranks.len());
     ratings
@@ -117,7 +162,7 @@ fn mean(values: &[i32]) -> i32 {
     if values.is_empty() {
         0
     } else {
-        values.iter().map(|x| *x as i64).sum::<i64>() as i32 / values.len() as i32
+        (values.iter().map(|x| *x as i64).sum::<i64>() / values.len() as i64) as i32
     }
 }
 

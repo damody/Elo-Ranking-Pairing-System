@@ -1,8 +1,8 @@
 use crate::{
-    components::AcceptState,
+    components::{AcceptState, QueueMode},
     credit::CreditCause,
     id::{PartyId, PlayerId, ProposalId, TicketId},
-    matching::Candidate,
+    matching::{bot_fill::Bot, Candidate},
 };
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -21,6 +21,9 @@ pub struct Proposal {
     pub responses: BTreeMap<PlayerId, AcceptState>,
     pub deadline: u64,
     pub state: ProposalState,
+    pub mode: QueueMode,
+    /// Bots per team, when people were too few.
+    pub bots: Vec<Vec<Bot>>,
 }
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProposalError {
@@ -50,6 +53,12 @@ impl Proposal {
             responses,
             deadline: now.saturating_add(timeout),
             state: ProposalState::AwaitingAccept,
+            mode: match (c.teams.len(), c.teams.iter().map(Vec::len).sum::<usize>()) {
+                (8, _) => QueueMode::FreeForAll,
+                (_, 10) => QueueMode::FiveVsFive,
+                _ => QueueMode::OneVsOne,
+            },
+            bots: Vec::new(),
         }
     }
     pub fn respond(
