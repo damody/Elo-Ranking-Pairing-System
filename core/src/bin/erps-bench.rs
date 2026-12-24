@@ -498,6 +498,25 @@ fn rounds(players: usize) {
     }
 }
 
+/// How good a simulated player really is. Results have to follow from something like this:
+/// with coin flips the ratings drift apart without end, until nobody fits anybody.
+fn skill(player: &str) -> f64 {
+    let mut state = player
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let sum: u64 = (0..12)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % 1000
+        })
+        .sum();
+    // Twelve uniform values make a normal one.
+    1000.0 + (sum as f64 / 1000.0 - 6.0) * 200.0
+}
 /// Keeps players queueing, cancelling, playing, not showing up, blocking each other and
 /// reconnecting over real connections. Prints the memory of the whole process, clients
 /// included, and how long requests took, ten times or every five minutes.
@@ -515,6 +534,10 @@ async fn soak(players: usize, seconds: u64) {
         played: AtomicUsize,
         called_off: AtomicUsize,
         refused: AtomicUsize,
+        /// Matches taken back by the server before they had a result.
+        withdrawn: AtomicUsize,
+        reported: Mutex<std::collections::VecDeque<String>>,
+        ratings: Mutex<std::collections::BTreeMap<usize, i32>>,
         connects: AtomicUsize,
         ids: Mutex<Vec<String>>,
         /// One request in 16.
@@ -540,13 +563,27 @@ async fn soak(players: usize, seconds: u64) {
     tokio::spawn(async move {
         let mut number = 0u64;
         while let Some(event) = launches.recv().await {
-            let HostEvent::Launch(launch) = event else {
-                continue;
+            let launch = match event {
+                HostEvent::Launch(launch) => launch,
+                HostEvent::Cancel { match_id } => {
+                    let over = counted.reported.lock().unwrap().contains(&match_id);
+                    counted.withdrawn.fetch_add(usize::from(!over), Relaxed);
+                    continue;
+                }
+                HostEvent::Refused(error) => panic!("the host was refused: {error}"),
             };
             number += 1;
             let absent = number % 20 == 0;
             let (host, seen) = (host.clone(), counted.clone());
             tokio::spawn(async move {
+                let strength = |team: usize| -> f64 {
+                    let people = &launch.teams[team].players;
+                    people.iter().map(|p| skill(&p.id)).sum::<f64>() / people.len() as f64
+                };
+                let chance = 1.0 / (1.0 + 10f64.powf((strength(1) - strength(0)) / 400.0));
+                // Any even spread over 0..1 will do as luck.
+                let luck = (number as f64 * 0.618_033_988_75).fract();
+                let winner = u32::from(luck >= chance);
                 let people = launch.teams.iter().flat_map(|team| &team.players);
                 let tokens: Vec<_> = people.map(|p| (p.id.clone(), "t".to_owned())).collect();
                 let one = tokens[number as usize % tokens.len()].0.clone();
@@ -558,9 +595,16 @@ async fn soak(players: usize, seconds: u64) {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
+                {
+                    let mut reported = seen.reported.lock().unwrap();
+                    reported.push_back(launch.match_id.clone());
+                    if reported.len() > 1000 {
+                        reported.pop_front();
+                    }
+                }
                 let (outcome, leavers, count) = match absent {
                     true => (Outcome::NoContest, vec![one], &seen.called_off),
-                    false => (Outcome::Won(number as u32 % 2), vec![], &seen.played),
+                    false => (Outcome::Won(winner), vec![], &seen.played),
                 };
                 if host
                     .report(&launch.match_id, outcome, leavers)
@@ -611,6 +655,10 @@ async fn soak(players: usize, seconds: u64) {
                     let Ok(state) = client.get_state().await else {
                         break;
                     };
+                    if let Some(profile) = &state.profile {
+                        let rating = profile.rating_five_v_five;
+                        seen.ratings.lock().unwrap().insert(number, rating);
+                    }
                     let mut worked = Ok(());
                     if let Some(proposal) = state.proposal_id {
                         let _ = client.accept_match(proposal).await;
@@ -639,14 +687,25 @@ async fn soak(players: usize, seconds: u64) {
         });
     }
     let started = Instant::now();
+    let mut before = 0;
     while started.elapsed().as_secs() < seconds {
         tokio::time::sleep(Duration::from_secs((seconds / 10).clamp(1, 300))).await;
+        let played = seen.played.load(Relaxed);
+        let lately = played - before;
+        before = played;
+        let ratings: Vec<f64> = {
+            let ratings = seen.ratings.lock().unwrap();
+            ratings.values().map(|rating| f64::from(*rating)).collect()
+        };
+        let mean = ratings.iter().sum::<f64>() / ratings.len().max(1) as f64;
+        let square = ratings.iter().map(|r| (r - mean).powi(2)).sum::<f64>();
+        let spread = (square / ratings.len().max(1) as f64).sqrt();
         let samples = std::mem::take(&mut *seen.samples.lock().unwrap());
         println!(
-            "soak {} {:>5}s matches={} called_off={} connects={} refused={} memory={:.1}MB journal={:.0}KB steps: {}",
+            "soak {} {:>5}s matches={played} lately={lately} rating_spread={spread:.0} withdrawn={} called_off={} connects={} refused={} memory={:.1}MB journal={:.0}KB steps: {}",
             target.kind(),
             started.elapsed().as_secs(),
-            seen.played.load(Relaxed),
+            seen.withdrawn.load(Relaxed),
             seen.called_off.load(Relaxed),
             seen.connects.load(Relaxed),
             seen.refused.load(Relaxed),
@@ -654,6 +713,7 @@ async fn soak(players: usize, seconds: u64) {
             std::fs::metadata(&path).map_or(0.0, |m| m.len() as f64 / 1e3),
             percentiles(samples),
         );
+        assert!(lately > 0, "nobody was matched any more");
     }
     let _ = std::fs::remove_file(path);
 }
