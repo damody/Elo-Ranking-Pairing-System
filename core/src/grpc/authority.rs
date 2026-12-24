@@ -1064,7 +1064,8 @@ impl AuthorityState {
                 let capacity = server.capacity_total.saturating_sub(server.capacity_used) / cost;
                 let instances = usize::from(server.max_instances)
                     .saturating_sub(crate::placement::active_instances(server));
-                Some(instances.min(capacity as usize))
+                let free = self.registry.free_matches(server.id);
+                Some(instances.min(capacity as usize).min(free))
             })
             .sum();
         let promised = self
@@ -1386,6 +1387,7 @@ impl AuthorityState {
                     && regions.contains(&s.region)
                     && self.controls.contains_key(&s.id)
                     && crate::placement::active_instances(s) < usize::from(s.max_instances)
+                    && self.registry.free_matches(s.id) > 0
             })
             .filter_map(|s| {
                 let cost = s.mode_costs.get(&mode).copied()?;
@@ -1429,6 +1431,7 @@ impl AuthorityState {
         if !sent {
             return Err(Status::unavailable("server control stream unavailable"));
         }
+        self.registry.use_free_match(server_id);
         if let Some(server) = self.registry.servers.get_mut(&server_id) {
             server.capacity_used += cost;
             server.instances.insert(
@@ -1755,6 +1758,11 @@ impl AuthorityState {
                     .heartbeat(id, generation, now, heartbeat.capacity_used)
                     .map_err(|error| Status::failed_precondition(error.to_string()))?;
                 self.recover_matches(id);
+            }
+            Some(pb::server_control::Message::FreeMatches(free)) => {
+                if self.registry.set_free_matches(id, free.matches) {
+                    self.match_again = true;
+                }
             }
             Some(pb::server_control::Message::LaunchResult(result)) => {
                 let match_id = MatchId::from_str(&result.match_id)

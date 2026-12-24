@@ -1386,3 +1386,30 @@ fn deleting_an_account_leaves_queue_and_party_but_waits_for_a_match() {
     assert!(!game.state.forget(player(0)));
     assert!(game.state.player_sessions.contains_key(&player(0)));
 }
+
+#[test]
+fn nobody_is_matched_for_a_machine_without_room() {
+    let (mut game, server) = Game::with_server(ErpsConfig::default(), 5);
+    let room = |matches| pb::server_control::Message::FreeMatches(pb::FreeMatches { matches });
+    game.control(server, room(0));
+    game.solos(4, QueueMode::OneVsOne);
+    game.tick();
+    assert!(game.state.proposals.is_empty(), "they just keep waiting");
+    // Room for one of the two matches, and the promise counts before the machine says so.
+    game.control(server, room(1));
+    game.tick();
+    assert_eq!(game.state.proposals.len(), 1);
+    game.accept_all();
+    assert_eq!(game.launches(server).len(), 1);
+    game.tick();
+    assert_eq!(game.state.registry.free_matches(server), 0);
+    assert_eq!(game.state.tickets.len(), 2);
+    // A heartbeat alone changes nothing; the next word of the machine does.
+    game.wait(1000);
+    assert_eq!(game.state.tickets.len(), 2);
+    game.control(server, room(3));
+    game.tick();
+    game.accept_all();
+    assert_eq!(game.launches(server).len(), 1);
+    game.check();
+}

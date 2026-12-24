@@ -61,8 +61,26 @@ pub struct ServerLimits {
 #[derive(Default)]
 pub struct Registry {
     pub servers: BTreeMap<ServerId, GameServer>,
+    /// What machines said they can still start, less what they were given since. A machine may
+    /// have other work than ours, which its registered limits do not show.
+    free: BTreeMap<ServerId, u32>,
 }
 impl Registry {
+    pub fn free_matches(&self, id: ServerId) -> usize {
+        self.free.get(&id).map_or(usize::MAX, |free| *free as usize)
+    }
+    /// Returns whether there may be more room than before.
+    pub fn set_free_matches(&mut self, id: ServerId, free: u32) -> bool {
+        let before = self.free_matches(id);
+        self.free.insert(id, free);
+        self.free_matches(id) > before
+    }
+    /// One more match was given to the machine; its next message counts it itself.
+    pub fn use_free_match(&mut self, id: ServerId) {
+        if let Some(free) = self.free.get_mut(&id) {
+            *free = free.saturating_sub(1);
+        }
+    }
     pub fn is_current_generation(&self, id: ServerId, generation: ServerGeneration) -> bool {
         self.servers
             .get(&id)
@@ -154,6 +172,7 @@ impl Registry {
             server.capacity_used = capacity_used;
             server.failures = old.failures;
         }
+        self.free.remove(&server.id);
         self.servers.insert(server.id, server);
         Ok(())
     }

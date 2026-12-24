@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Channel, Code, Status};
 
@@ -104,6 +104,8 @@ struct Running {
 struct Shared {
     options: HostOptions,
     running: Mutex<BTreeMap<String, Running>>,
+    free: Mutex<Option<u32>>,
+    free_changed: Notify,
 }
 impl Shared {
     fn running(&self) -> MutexGuard<'_, BTreeMap<String, Running>> {
@@ -139,6 +141,16 @@ impl Shared {
         drop(running);
         self.control(pb::server_control::Message::Heartbeat(beat))
     }
+    /// The heartbeat and, if the owner said so, the room left. Repeated every time because
+    /// ERPS counts down what it gives us and forgets everything in a restart.
+    fn regular(&self) -> impl Iterator<Item = pb::ServerControl> + '_ {
+        let free = *self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let free = free.map(|matches| {
+            let message = pb::FreeMatches { matches };
+            self.control(pb::server_control::Message::FreeMatches(message))
+        });
+        std::iter::once(self.heartbeat()).chain(free)
+    }
     fn launch_result(&self, match_id: &str, state: &str, reason: &str) -> pb::ServerControl {
         self.control(pb::server_control::Message::LaunchResult(
             pb::LaunchResult {
@@ -166,6 +178,8 @@ impl Host {
         let shared = Arc::new(Shared {
             options,
             running: Mutex::default(),
+            free: Mutex::default(),
+            free_changed: Notify::new(),
         });
         register(&shared, &mut rpc.clone()).await?;
         let (events, received) = mpsc::channel(64);
@@ -184,6 +198,20 @@ impl Host {
             },
             received,
         ))
+    }
+    /// Says how many more matches this machine could start now, besides those it was already
+    /// given: for machines that also do other work. With 0 no players are matched for it, so
+    /// raise it again when there is room. A change is sent at once. Never called, only the
+    /// limits in [`HostOptions`] count.
+    pub fn set_free(&self, matches: u32) {
+        let mut free = self
+            .shared
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if free.replace(matches) != Some(matches) {
+            self.shared.free_changed.notify_one();
+        }
     }
     /// Lets the players in. `tokens` holds one secret per player of the match. Calling it
     /// again replaces the address and tokens.
@@ -372,7 +400,9 @@ async fn serve(
 ) -> Result<Ended, Status> {
     let (tx, rx) = mpsc::channel(64);
     let closed = |_| Status::unavailable("control stream closed");
-    tx.send(shared.heartbeat()).await.map_err(closed)?;
+    for message in shared.regular().collect::<Vec<_>>() {
+        tx.send(message).await.map_err(closed)?;
+    }
     let mut incoming = rpc
         .control_stream(ReceiverStream::new(rx))
         .await?
@@ -387,7 +417,15 @@ async fn serve(
     loop {
         let control = tokio::select! {
             _ = beat.tick() => {
-                tx.send(shared.heartbeat()).await.map_err(closed)?;
+                for message in shared.regular().collect::<Vec<_>>() {
+                    tx.send(message).await.map_err(closed)?;
+                }
+                continue;
+            }
+            () = shared.free_changed.notified() => {
+                for message in shared.regular().collect::<Vec<_>>() {
+                    tx.send(message).await.map_err(closed)?;
+                }
                 continue;
             }
             command = commands.recv() => {

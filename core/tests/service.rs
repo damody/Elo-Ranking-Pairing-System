@@ -876,3 +876,46 @@ async fn a_lost_machine_frees_the_players_and_the_admin_sees_it() {
         assert_eq!(state.profile.unwrap().rating_one_v_one, 1000);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_busy_with_other_work_gets_no_match_until_it_has_room() {
+    let server = Server::start(ErpsConfig::default()).await;
+    let (host, mut launches) = server.host(4).await;
+    host.set_free(0);
+    // Longer than a heartbeat.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (left, left_events) = queued(&server, "left", QueueMode::OneVsOne).await;
+    let (right, right_events) = queued(&server, "right", QueueMode::OneVsOne).await;
+    let mut players = Vec::new();
+    for (mut client, mut events) in [(left, left_events), (right, right_events)] {
+        let quiet = timeout(Duration::from_millis(700), async {
+            while let Some(event) = events.next().await {
+                if let Ok(Event::Proposal { .. }) = event {
+                    return;
+                }
+            }
+        });
+        assert!(quiet.await.is_err(), "matched although nobody can host");
+        let state = client.get_state().await.unwrap();
+        assert!(state.ticket_id.is_some(), "still in the queue");
+        players.push((client, events));
+    }
+    host.set_free(1);
+    let accepting: Vec<_> = players
+        .into_iter()
+        .map(|(mut client, mut events)| {
+            tokio::spawn(async move {
+                while let Some(event) = events.next().await {
+                    if let Ok(Event::Proposal { proposal_id, .. }) = event {
+                        client.accept_match(proposal_id).await.unwrap();
+                        return (client, events);
+                    }
+                }
+                panic!("no match")
+            })
+        })
+        .collect();
+    let launch = next_launch(&mut launches).await;
+    assert_eq!(launch.teams.len(), 2);
+    drop(accepting);
+}

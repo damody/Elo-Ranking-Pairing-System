@@ -41,8 +41,11 @@ message RegisterServerRequest { ApiVersion api = 1; string auth_token = 2; strin
 message ModeCost { QueueMode mode = 1; uint32 cost = 2; }
 message InstanceState { string match_id = 1; string state = 2; uint32 reserved_cost = 3; string endpoint = 4; string connection_token = 5; }
 message RegisterServerResponse { bool accepted = 1; string code = 2; }
-message ServerControl { string server_id = 1; uint64 generation = 2; oneof message { Heartbeat heartbeat = 3; LaunchResult launch_result = 4; InstanceState instance = 5; MatchResult match_result = 6; } string auth_token = 7; ApiVersion api = 8; }
+message ServerControl { string server_id = 1; uint64 generation = 2; oneof message { Heartbeat heartbeat = 3; LaunchResult launch_result = 4; InstanceState instance = 5; MatchResult match_result = 6; FreeMatches free_matches = 9; } string auth_token = 7; ApiVersion api = 8; }
 message Heartbeat { uint32 capacity_used = 1; uint32 running_instances = 2; }
+// How many more matches the machine could start now, besides those it was already given. Never
+// sent, only the registered limits count.
+message FreeMatches { uint32 matches = 1; }
 message LaunchResult { string match_id = 1; string state = 2; string endpoint = 3; string connection_token = 4; string reason = 5; }
 message PlayerPlacement { string player_id = 1; uint32 rank = 2; }
 message MatchResult { string match_id = 1; repeated PlayerPlacement placements = 2; }
