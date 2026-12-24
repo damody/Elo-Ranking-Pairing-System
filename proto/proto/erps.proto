@@ -17,13 +17,15 @@ message JoinPartyRequest { MutationMeta meta = 1; string invite_token = 2; }
 message RenamePartyRequest { MutationMeta meta = 1; string party_id = 2; uint64 revision = 3; string name = 4; }
 message MemberRequest { MutationMeta meta = 1; string party_id = 2; uint64 revision = 3; string player_id = 4; }
 message EnqueueRequest { MutationMeta meta = 1; string party_id = 2; uint64 revision = 3; QueueMode mode = 4; repeated string allowed_regions = 5; bool no_bots = 6; }
+// Keeps player_id off this player's team (blocked), or allows them again. Parties stay together.
+message BlockRequest { MutationMeta meta = 1; string player_id = 2; bool blocked = 3; }
 message ProposalResponseRequest { MutationMeta meta = 1; string proposal_id = 2; }
 message StateRequest { string session_token = 1; ApiVersion api = 2; }
 message WatchEventsRequest { string session_token = 1; ApiVersion api = 2; }
 message OperationResult { bool accepted = 1; string code = 2; string message = 3; string entity_id = 4; uint64 revision = 5; }
 message PlayerView { string player_id = 1; int32 rating = 2; uint32 credit = 3; int32 rating_one_v_one = 4; int32 rating_five_v_five = 5; int32 rating_free_for_all = 6; }
 message PartyView { string party_id = 1; string name = 2; string leader_id = 3; repeated PlayerView members = 4; uint64 revision = 5; string state = 6; }
-message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; }
+message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; repeated string blocked_player_ids = 13; }
 message MatchEvent { string match_id = 1; QueueMode mode = 2; repeated Team teams = 3; string endpoint = 4; string connection_token = 5; }
 // Teams list people in player_ids and computer players in bots.
 message Team { uint32 team_index = 1; repeated string player_ids = 2; repeated Bot bots = 3; }
@@ -51,8 +53,8 @@ message PublishMatchRequest { ApiVersion api = 1; string auth_token = 2; string 
 message PlayerAccess { string player_id = 1; string connection_token = 2; }
 enum MatchOutcome { MATCH_OUTCOME_UNSPECIFIED = 0; MATCH_OUTCOME_TEAM_WON = 1; MATCH_OUTCOME_DRAW = 2; MATCH_OUTCOME_NO_CONTEST = 3; }
 // Result of a two-team match. leaver_ids left for good before the end;
-// with NO_CONTEST they are the players who caused it: they lose credit, nobody loses rating. Repeating a report is
-// safe: code is ALREADY_SETTLED and nothing changes.
+// with NO_CONTEST they are the players who caused it: they lose credit, nobody loses
+// rating, and the other parties go back to the queue. Repeating a report is safe: code is ALREADY_SETTLED and nothing changes.
 message MatchReport { ApiVersion api = 1; string auth_token = 2; string server_id = 3; uint64 generation = 4; string match_id = 5; MatchOutcome outcome = 6; uint32 winning_team = 7; repeated string leaver_ids = 8; }
 message ReconcileRequest { string server_id = 1; uint64 generation = 2; repeated InstanceState instances = 3; string auth_token = 4; ApiVersion api = 5; }
 message ServerList { repeated ServerSummary servers = 1; }
@@ -90,6 +92,7 @@ service MatchmakingService {
   rpc CancelQueue(PartyRequest) returns (OperationResult);
   rpc AcceptMatch(ProposalResponseRequest) returns (OperationResult);
   rpc RejectMatch(ProposalResponseRequest) returns (OperationResult);
+  rpc SetBlocked(BlockRequest) returns (OperationResult);
   rpc GetState(StateRequest) returns (ClientState);
   rpc WatchEvents(WatchEventsRequest) returns (stream ClientEvent);
 }
@@ -101,3 +104,29 @@ service GameServerService {
   rpc ReportMatch(MatchReport) returns (OperationResult);
 }
 service AdminService { rpc Snapshot(AdminSnapshotRequest) returns (AdminSnapshot); }
+
+// Accounts with an email address and a password. Errors carry the metadata erps-reason (email,
+// weak-password, wrong-login, wrong-password, wrong-code, login-expired, too-many with
+// erps-retry-after-seconds, busy, no-mail, in-match, unavailable).
+enum CodePurpose { CODE_PURPOSE_UNSPECIFIED = 0; CODE_PURPOSE_REGISTER = 1; CODE_PURPOSE_RESET_PASSWORD = 2; }
+message CodeRequest { ApiVersion api = 1; string email = 2; CodePurpose purpose = 3; }
+// The same answer whether or not the address has an account.
+message CodeResponse { uint32 expires_in_seconds = 1; }
+message NewPasswordRequest { ApiVersion api = 1; string email = 2; string code = 3; string password = 4; }
+message LoginRequest { ApiVersion api = 1; string email = 2; string password = 3; }
+// login_token is the auth_token of ConnectRequest.
+message LoginResponse { string player_id = 1; string login_token = 2; int64 expires_at_ms = 3; }
+message ChangePasswordRequest { ApiVersion api = 1; string login_token = 2; string old_password = 3; string new_password = 4; }
+message LogoutRequest { ApiVersion api = 1; string login_token = 2; bool everywhere = 3; }
+message DeleteAccountRequest { ApiVersion api = 1; string login_token = 2; string password = 3; }
+message AccountResult {}
+
+service AccountService {
+  rpc RequestCode(CodeRequest) returns (CodeResponse);
+  rpc Register(NewPasswordRequest) returns (LoginResponse);
+  rpc ResetPassword(NewPasswordRequest) returns (LoginResponse);
+  rpc Login(LoginRequest) returns (LoginResponse);
+  rpc ChangePassword(ChangePasswordRequest) returns (LoginResponse);
+  rpc Logout(LogoutRequest) returns (AccountResult);
+  rpc DeleteAccount(DeleteAccountRequest) returns (AccountResult);
+}

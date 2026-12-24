@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "proto", "client", "client-ffi"]
+members = ["core", "proto", "client", "client-ffi", "accounts"]
 
 [workspace.package]
 version = "0.1.0"
@@ -31,6 +31,12 @@ tonic-health = "0.12"
 tracing = "0.1"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["serde", "v4"] }
+
+# Unoptimised password hashing takes most of a second and dominates the tests.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 debug = "none"

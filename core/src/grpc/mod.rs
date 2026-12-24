@@ -109,7 +109,23 @@ impl CoreHandle {
             let batch_window = std::time::Duration::from_millis(config.batch_window_ms);
             let mut state = AuthorityState::new(config, actor_metrics);
             state.id_epoch = id_epoch;
-            state.restore(actor_profiles.open_matches());
+            let running = actor_profiles.open_matches();
+            let mut playing = BTreeMap::new();
+            for player in running.iter().flat_map(|record| record.parties.keys()) {
+                while !playing.contains_key(player) {
+                    match actor_profiles.load(*player).await {
+                        Ok(profile) => {
+                            playing.insert(*player, profile);
+                        }
+                        Err(error) => {
+                            // Going on without it would overwrite the stored rating later.
+                            tracing::error!(%error, "waiting for a stored profile");
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+            }
+            state.restore(running, playing);
             let mut interval = tokio::time::interval(TICK);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -184,6 +200,22 @@ impl CoreHandle {
                     let _ = tx.send(job).await;
                 });
             }
+        }
+    }
+    /// For steps that must happen: waits while the queue is full instead of giving up.
+    #[cfg(feature = "accounts")]
+    async fn call_patiently(&self, f: impl FnOnce(&mut AuthorityState) + Send + 'static) {
+        let (done, finished) = oneshot::channel();
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let job = JobEnvelope {
+            sequence,
+            apply: Box::new(move |state| {
+                f(state);
+                let _ = done.send(());
+            }),
+        };
+        if self.tx.send(job).await.is_ok() {
+            let _ = finished.await;
         }
     }
     async fn call<R: Send + 'static>(
@@ -413,7 +445,8 @@ impl MatchmakingService for MatchmakingGrpc {
     ) -> Result<Response<pb::ConnectResponse>, Status> {
         let req = request.into_inner();
         check_api(req.api.as_ref())?;
-        let player = self.validator.validate(&req.auth_token)?;
+        let validator = self.validator.clone();
+        let player = validator.validate(&req.auth_token)?;
         let profile = self
             .core
             .profiles
@@ -423,6 +456,11 @@ impl MatchmakingService for MatchmakingGrpc {
         let value = self
             .core
             .call(move |s| {
+                // A logout meanwhile already closed this player's sessions; do not add one.
+                validator.validate(&req.auth_token)?;
+                if s.leaving.contains(&player) {
+                    return Err(Status::unauthenticated("this account is being deleted"));
+                }
                 let token = s.open_session(player, profile);
                 Ok(pb::ConnectResponse {
                     session_token: token,
@@ -584,6 +622,26 @@ impl MatchmakingService for MatchmakingGrpc {
                 s.emit_party(id);
                 s.emit_state(target);
                 Ok(s.remember(player, rid, ok(id, rev)))
+            })
+            .await?;
+        Ok(Response::new(value))
+    }
+    async fn set_blocked(
+        &self,
+        request: Request<pb::BlockRequest>,
+    ) -> Result<Response<pb::OperationResult>, Status> {
+        let req = request.into_inner();
+        let value = self
+            .core
+            .call(move |s| {
+                let (player, rid) = s.meta(req.meta.as_ref())?;
+                if let Some(v) = s.cached(player, &rid) {
+                    return Ok(v);
+                }
+                let other = PlayerId::from_str(&req.player_id)
+                    .map_err(|_| Status::invalid_argument("invalid player_id"))?;
+                s.set_blocked(player, other, req.blocked)?;
+                Ok(s.remember(player, rid, ok(other, 0)))
             })
             .await?;
         Ok(Response::new(value))
@@ -1315,6 +1373,45 @@ pub async fn serve_with_validators(
     server_validator: Arc<dyn ServerTokenValidator>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    serve_all(
+        addr,
+        config,
+        validator,
+        server_validator,
+        #[cfg(feature = "accounts")]
+        None,
+        shutdown,
+    )
+    .await
+}
+/// Players log in with email address and password; see [`erps_accounts`].
+#[cfg(feature = "accounts")]
+pub async fn serve_with_accounts(
+    addr: std::net::SocketAddr,
+    config: ErpsConfig,
+    accounts: Arc<erps_accounts::Accounts>,
+    server_validator: Arc<dyn ServerTokenValidator>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let validator = accounts.clone();
+    serve_all(
+        addr,
+        config,
+        validator,
+        server_validator,
+        Some(accounts),
+        shutdown,
+    )
+    .await
+}
+async fn serve_all(
+    addr: std::net::SocketAddr,
+    config: ErpsConfig,
+    validator: Arc<dyn TokenValidator>,
+    server_validator: Arc<dyn ServerTokenValidator>,
+    #[cfg(feature = "accounts")] accounts: Option<Arc<erps_accounts::Accounts>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
     config.validate()?;
     let tls_pair = config
         .tls_certificate_path
@@ -1339,6 +1436,24 @@ pub async fn serve_with_validators(
         GameServerGrpc::with_validator(core.clone(), server_validator),
     );
     let drain_core = core.clone();
+    #[cfg(feature = "accounts")]
+    let accounts = accounts.map(|accounts| {
+        let weak = Arc::downgrade(&accounts);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let Some(accounts) = weak.upgrade() else {
+                    return;
+                };
+                let _ = tokio::task::spawn_blocking(move || accounts.flush()).await;
+            }
+        });
+        pb::account_service_server::AccountServiceServer::new(
+            erps_accounts::grpc::AccountGrpc::new(accounts, Arc::new(core.clone())),
+        )
+        // Nothing here is long; do not even read what is.
+        .max_decoding_message_size(16 * 1024)
+    });
     let admin = pb::admin_service_server::AdminServiceServer::new(AdminGrpc::new(core));
     let (mut reporter, health) = tonic_health::server::health_reporter();
     reporter
@@ -1373,12 +1488,16 @@ pub async fn serve_with_validators(
         .add_service(health)
         .add_service(matchmaking)
         .add_service(games)
-        .add_service(admin)
-        .serve_with_shutdown(addr, wrapped_shutdown);
+        .add_service(admin);
+    #[cfg(feature = "accounts")]
+    let server = server.add_optional_service(accounts);
+    let server = server.serve_with_shutdown(addr, wrapped_shutdown);
     tokio::select! {result=server=>result?,_=async{let _=drain_rx.await;tokio::time::sleep(grace).await;}=>anyhow::bail!("bounded graceful shutdown deadline exceeded")}
     Ok(())
 }
 
+#[cfg(feature = "accounts")]
+mod accounts;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]

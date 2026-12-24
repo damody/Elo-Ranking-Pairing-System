@@ -12,6 +12,7 @@ use thiserror::Error;
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 
+pub mod account;
 pub mod host;
 
 pub const API_MAJOR: u32 = 1;
@@ -31,13 +32,22 @@ pub enum Error {
     Protocol(&'static str),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ConnectOptions {
     pub endpoint: String,
     pub auth_token: String,
     pub tls_domain: Option<String>,
     pub tls_ca_pem: Option<Vec<u8>>,
     pub connect_timeout: Duration,
+}
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("endpoint", &self.endpoint)
+            .field("tls_domain", &self.tls_domain)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish_non_exhaustive()
+    }
 }
 impl ConnectOptions {
     pub fn plaintext_loopback(endpoint: impl Into<String>, auth_token: impl Into<String>) -> Self {
@@ -355,6 +365,33 @@ impl Client {
                 .await?
                 .into_inner(),
         )
+    }
+    /// Keeps a player off this player's team, or allows them again. Parties stay together.
+    pub async fn set_blocked(
+        &mut self,
+        player_id: impl Into<String>,
+        blocked: bool,
+    ) -> Result<Operation, Error> {
+        let meta = self.meta()?;
+        operation(
+            self.rpc
+                .set_blocked(pb::BlockRequest {
+                    meta: Some(meta),
+                    player_id: player_id.into(),
+                    blocked,
+                })
+                .await?
+                .into_inner(),
+        )
+    }
+    /// The players this player keeps off their team.
+    pub async fn blocked_players(&mut self) -> Result<Vec<String>, Error> {
+        let request = pb::StateRequest {
+            session_token: self.token()?,
+            api: Some(api()),
+        };
+        let state = self.rpc.get_state(request).await?.into_inner();
+        Ok(state.blocked_player_ids)
     }
     pub async fn rename_party(
         &mut self,

@@ -1,0 +1,182 @@
+//! Sign-up and login with an email address and a password.
+//!
+//! The token of a [`Login`] is the `auth_token` for [`crate::Client::connect`]. Keep it in the
+//! system's credential store, never in a settings file or a log, and never keep the password.
+use crate::{api, channel, ConnectOptions, Error};
+use erps_proto::v1::{self as pb, account_service_client::AccountServiceClient};
+use tonic::transport::Channel;
+
+#[derive(Clone)]
+pub struct AccountClient {
+    rpc: AccountServiceClient<Channel>,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Login {
+    pub player_id: String,
+    pub token: String,
+    /// The player has to type the password again after this, or after 30 days without playing.
+    pub expires_at_ms: i64,
+}
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Login")
+            .field("player_id", &self.player_id)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeFor {
+    Register,
+    ResetPassword,
+}
+/// Why a request was refused, for the text to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not an email address.
+    Email,
+    /// Shorter than ten characters, too common, or the address itself.
+    WeakPassword,
+    /// Address or password; the server does not say which.
+    WrongLogin,
+    /// The old password of a logged-in player.
+    WrongPassword,
+    /// Wrong, used or older than 15 minutes.
+    WrongCode,
+    /// Log in again.
+    LoginExpired,
+    TooManyAttempts {
+        retry_after_seconds: u64,
+    },
+    /// The server cannot send mail, so there is no sign-up.
+    SignUpClosed,
+    /// Deleting has to wait for the end of the match.
+    InMatch,
+    /// No connection, or the server is overloaded: try again later.
+    Unavailable,
+}
+impl Refusal {
+    pub fn of(error: &Error) -> Self {
+        let Error::Rpc(status) = error else {
+            return Self::Unavailable;
+        };
+        let text = |name| status.metadata().get(name)?.to_str().ok();
+        match text("erps-reason").unwrap_or_default() {
+            "email" => Self::Email,
+            "weak-password" => Self::WeakPassword,
+            "wrong-login" => Self::WrongLogin,
+            "wrong-password" => Self::WrongPassword,
+            "wrong-code" => Self::WrongCode,
+            "login-expired" => Self::LoginExpired,
+            "too-many" => Self::TooManyAttempts {
+                retry_after_seconds: text("erps-retry-after-seconds")
+                    .and_then(|seconds| seconds.parse().ok())
+                    .unwrap_or(60),
+            },
+            "no-mail" => Self::SignUpClosed,
+            "in-match" => Self::InMatch,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+fn login(response: pb::LoginResponse) -> Login {
+    Login {
+        player_id: response.player_id,
+        token: response.login_token,
+        expires_at_ms: response.expires_at_ms,
+    }
+}
+impl AccountClient {
+    /// `auth_token` of the options is not used.
+    pub async fn connect(options: &ConnectOptions) -> Result<Self, Error> {
+        Ok(Self {
+            rpc: AccountServiceClient::new(channel(options).await?),
+        })
+    }
+    /// Asks for a code by mail; returns for how many seconds it will be good. The answer does
+    /// not tell whether the address has an account, so say "if this address can be used ...".
+    pub async fn request_code(&mut self, email: &str, purpose: CodeFor) -> Result<u32, Error> {
+        let purpose = match purpose {
+            CodeFor::Register => pb::CodePurpose::Register,
+            CodeFor::ResetPassword => pb::CodePurpose::ResetPassword,
+        };
+        let request = pb::CodeRequest {
+            api: Some(api()),
+            email: email.into(),
+            purpose: purpose as i32,
+        };
+        let response = self.rpc.request_code(request).await?.into_inner();
+        Ok(response.expires_in_seconds)
+    }
+    fn new_password(email: &str, code: &str, password: &str) -> pb::NewPasswordRequest {
+        pb::NewPasswordRequest {
+            api: Some(api()),
+            email: email.into(),
+            code: code.into(),
+            password: password.into(),
+        }
+    }
+    pub async fn register(
+        &mut self,
+        email: &str,
+        code: &str,
+        password: &str,
+    ) -> Result<Login, Error> {
+        let request = Self::new_password(email, code, password);
+        Ok(login(self.rpc.register(request).await?.into_inner()))
+    }
+    /// Also logs every other device out.
+    pub async fn reset_password(
+        &mut self,
+        email: &str,
+        code: &str,
+        password: &str,
+    ) -> Result<Login, Error> {
+        let request = Self::new_password(email, code, password);
+        Ok(login(self.rpc.reset_password(request).await?.into_inner()))
+    }
+    pub async fn login(&mut self, email: &str, password: &str) -> Result<Login, Error> {
+        let request = pb::LoginRequest {
+            api: Some(api()),
+            email: email.into(),
+            password: password.into(),
+        };
+        Ok(login(self.rpc.login(request).await?.into_inner()))
+    }
+    /// Logs every device out. Replace the stored token by the new one and connect again.
+    pub async fn change_password(
+        &mut self,
+        token: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<Login, Error> {
+        let request = pb::ChangePasswordRequest {
+            api: Some(api()),
+            login_token: token.into(),
+            old_password: old.into(),
+            new_password: new.into(),
+        };
+        Ok(login(self.rpc.change_password(request).await?.into_inner()))
+    }
+    /// Ends this login, or with `everywhere` all of them.
+    pub async fn logout(&mut self, token: &str, everywhere: bool) -> Result<(), Error> {
+        let request = pb::LogoutRequest {
+            api: Some(api()),
+            login_token: token.into(),
+            everywhere,
+        };
+        self.rpc.logout(request).await?;
+        Ok(())
+    }
+    /// Deletes account, ratings and block list for good.
+    pub async fn delete_account(&mut self, token: &str, password: &str) -> Result<(), Error> {
+        let request = pb::DeleteAccountRequest {
+            api: Some(api()),
+            login_token: token.into(),
+            password: password.into(),
+        };
+        self.rpc.delete_account(request).await?;
+        Ok(())
+    }
+}

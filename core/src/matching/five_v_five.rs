@@ -63,6 +63,15 @@ pub(super) fn candidate(
     policy: &MatchPolicy,
 ) -> Option<Candidate> {
     let selected = || a.iter().chain(b).map(|index| &t[*index]);
+    let at_odds = |group: &[usize]| {
+        let pairs = group.iter().enumerate();
+        pairs
+            .flat_map(|(at, one)| group[at + 1..].iter().map(move |other| (one, other)))
+            .any(|(one, other)| t[*one].avoids(&t[*other]))
+    };
+    if at_odds(a) || at_odds(b) {
+        return None;
+    }
     let left_structure = structure(a, t);
     let right_structure = structure(b, t);
     if left_structure != right_structure {

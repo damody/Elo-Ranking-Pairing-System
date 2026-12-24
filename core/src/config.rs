@@ -42,6 +42,14 @@ pub struct ErpsConfig {
     pub state_path: Option<String>,
     /// How player tokens are checked when no token map is configured.
     pub player_auth: PlayerAuth,
+    /// Where `player_auth = "account"` keeps the accounts, and the key without which that file
+    /// is worthless. Back them up in different places.
+    pub accounts_path: Option<String>,
+    pub accounts_key_path: Option<String>,
+    /// Development only: mails are written to this file instead of being sent.
+    pub mail_outbox_path: Option<String>,
+    /// Mails sent per day at most, over all players.
+    pub mails_per_day: u32,
     /// 5v5 parties waiting this long may meet uneven teams without a rating bonus; 0 = never.
     /// `erps-sim premades` shows no shorter waits from it, so it is off.
     pub five_v_five_relax_seconds: u64,
@@ -56,6 +64,8 @@ pub struct ErpsConfig {
     pub maximum_match_seconds: u64,
     /// Players without a connection or request for this long leave their party.
     pub session_idle_seconds: u64,
+    /// How many players one player can keep off their own team.
+    pub maximum_blocked_players: usize,
     pub bot_fill: BotFillPolicy,
 }
 
@@ -65,8 +75,11 @@ pub enum PlayerAuth {
     /// Any text is a player. Loopback development only.
     #[default]
     Development,
-    /// The game client keeps a long random secret; the player ID is derived from it.
+    /// The game client keeps a long random secret; the player ID is derived from it. For
+    /// development: nobody can take such an account to another computer.
     Device,
+    /// Email address and password; needs the `accounts` build feature.
+    Account,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -113,6 +126,10 @@ impl Default for ErpsConfig {
             server_classes: BTreeMap::new(),
             state_path: None,
             player_auth: PlayerAuth::Development,
+            accounts_path: None,
+            accounts_key_path: None,
+            mail_outbox_path: None,
+            mails_per_day: 500,
             five_v_five_relax_seconds: 0,
             five_v_five_rating_basis: Default::default(),
             leave_credit_penalty: 10,
@@ -120,6 +137,7 @@ impl Default for ErpsConfig {
             lost_match_seconds: 120,
             maximum_match_seconds: 3 * 3600,
             session_idle_seconds: 900,
+            maximum_blocked_players: 3,
             bot_fill: BotFillPolicy::default(),
         }
     }
@@ -147,6 +165,12 @@ pub enum ConfigError {
         "bot_fill: join_after_seconds must not exceed the other waits and rating_percent must be at most 100"
     )]
     BotFill,
+    #[error(
+        "player_auth = \"device\" and mail_outbox_path are for development on one machine only"
+    )]
+    DevelopmentOnly,
+    #[error("player_auth = \"account\" needs accounts_path and accounts_key_path")]
+    AccountFiles,
     #[error("TLS certificate and private key must be configured together")]
     TlsPair,
 }
@@ -224,6 +248,17 @@ impl ErpsConfig {
         {
             return Err(ConfigError::BotFill);
         }
+        let development = self.allow_development_plaintext && self.tls_certificate_path.is_none();
+        if !development
+            && (self.player_auth == PlayerAuth::Device || self.mail_outbox_path.is_some())
+        {
+            return Err(ConfigError::DevelopmentOnly);
+        }
+        if self.player_auth == PlayerAuth::Account
+            && (self.accounts_path.is_none() || self.accounts_key_path.is_none())
+        {
+            return Err(ConfigError::AccountFiles);
+        }
         if self.tls_certificate_path.is_some() != self.tls_private_key_path.is_some() {
             return Err(ConfigError::TlsPair);
         }
@@ -262,10 +297,46 @@ mod tests {
         assert!(standard.mode_costs.values().all(|cost| *cost > 0));
     }
     #[test]
+    fn development_shortcuts_are_refused_on_a_public_server() {
+        let public = ErpsConfig {
+            tls_certificate_path: Some("c".into()),
+            tls_private_key_path: Some("k".into()),
+            ..Default::default()
+        };
+        public.validate().unwrap();
+        let device = ErpsConfig {
+            player_auth: PlayerAuth::Device,
+            ..public.clone()
+        };
+        assert_eq!(device.validate(), Err(ConfigError::DevelopmentOnly));
+        let also_plaintext = ErpsConfig {
+            allow_development_plaintext: true,
+            ..device.clone()
+        };
+        assert_eq!(also_plaintext.validate(), Err(ConfigError::DevelopmentOnly));
+        let outbox = ErpsConfig {
+            mail_outbox_path: Some("m".into()),
+            ..public.clone()
+        };
+        assert_eq!(outbox.validate(), Err(ConfigError::DevelopmentOnly));
+        let no_files = ErpsConfig {
+            player_auth: PlayerAuth::Account,
+            ..public
+        };
+        assert_eq!(no_files.validate(), Err(ConfigError::AccountFiles));
+        let own_machine = ErpsConfig {
+            player_auth: PlayerAuth::Device,
+            allow_development_plaintext: true,
+            ..Default::default()
+        };
+        own_machine.validate().unwrap();
+    }
+    #[test]
     fn shipped_production_example_is_tls_only_and_has_trusted_server_classes() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/production.example.toml");
         let config = ErpsConfig::load(path).unwrap();
         assert!(!config.allow_development_plaintext);
+        assert_eq!(config.player_auth, PlayerAuth::Account);
         assert!(config.tls_certificate_path.is_some());
         assert!(config.tls_private_key_path.is_some());
         assert_eq!(config.server_classes.len(), 3);

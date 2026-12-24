@@ -17,6 +17,12 @@ unhealthy_after_missed = 3
 lost_after_seconds = 10
 graceful_shutdown_seconds = 10
 
+# "development": any text is a player. "account": real sign-up, with the mails in a file:
+# player_auth = "account"
+# accounts_path = "target/dev/accounts.jsonl"
+# accounts_key_path = "target/dev/accounts.key"
+# mail_outbox_path = "target/dev/mail.txt"
+
 [server_classes.standard]
 capacity_limit = 100
 max_instances = 20

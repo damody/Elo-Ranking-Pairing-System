@@ -1,0 +1,667 @@
+//! Accounts with an email address and a password for the matchmaking server.
+//!
+//! Neither is stored: the address only as a keyed fingerprint, the password only as an
+//! Argon2id hash that also needs the server key. The design and what it does not protect
+//! against is in `docs/plans/2026-12-25-matchmaking/accounts-security.md` of the game.
+#![forbid(unsafe_code)]
+
+pub mod email;
+pub mod grpc;
+pub mod keys;
+pub mod limits;
+pub mod mail;
+pub mod password;
+mod store;
+
+use email::Email;
+use keys::Keys;
+use limits::{Limits, Rule};
+use mail::{Mail, Mailer, Purpose};
+use password::Hasher;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
+};
+use store::Store;
+use thiserror::Error;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const MINUTE: u64 = 60_000;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
+/// A login nobody used for this long is over.
+pub const LOGIN_IDLE_MS: u64 = 30 * DAY;
+/// No login lasts longer than this.
+pub const LOGIN_LONGEST_MS: u64 = 180 * DAY;
+/// Devices logged in at a time; the oldest one is logged out.
+pub const LOGINS_PER_ACCOUNT: usize = 10;
+pub const CODE_LIFETIME_MS: u64 = 15 * MINUTE;
+/// Wrong guesses a code survives, over all sources. With eight digits that is one chance in a
+/// million; a low number would let anybody spoil somebody else's code.
+const CODE_ATTEMPTS: u32 = 100;
+const CODE_DIGITS: usize = 8;
+/// Codes waiting at a time; more would only come from an attack.
+const CODES: usize = 100_000;
+
+/// "Here" is one address from one source. A try is given back when it was no wrong guess.
+mod rules {
+    use super::*;
+    pub const LOGIN_HERE: Rule = Rule::new("login-here", 5, 15 * MINUTE);
+    pub const LOGIN_SOURCE: Rule = Rule::new("login-source", 30, 15 * MINUTE);
+    /// Not for sources where the player logged in lately, or anybody could lock them out.
+    pub const LOGIN_ACCOUNT: Rule = Rule::new("login-account", 50, HOUR);
+    pub const LOGGED_IN_HERE: Rule = Rule::new("logged-in-here", 1, 30 * DAY);
+    pub const PASSWORD_AGAIN: Rule = Rule::new("password-again", 5, 15 * MINUTE);
+    pub const CODE_HERE: Rule = Rule::new("code-here", 5, 15 * MINUTE);
+    pub const CODE_SOURCE: Rule = Rule::new("code-source", 30, 15 * MINUTE);
+    /// Password hashing is expensive, so right answers count here too.
+    pub const WORK_SOURCE: Rule = Rule::new("work-source", 60, MINUTE);
+    pub const WORK_PLAYER: Rule = Rule::new("work-player", 10, MINUTE);
+    /// Per mailbox and purpose, so that sign-up requests cannot use up the resets.
+    pub const MAIL_MINUTE: Rule = Rule::new("mail-minute", 1, MINUTE);
+    pub const MAIL_HERE: Rule = Rule::new("mail-here", 5, DAY);
+    pub const MAIL_DAY: Rule = Rule::new("mail-day", 10, DAY);
+    pub const MAIL_SOURCE: Rule = Rule::new("mail-source", 20, HOUR);
+}
+
+/// None of these messages contains an address, a password, a code or a token.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("this is not an email address")]
+    Email,
+    #[error("{0}")]
+    WeakPassword(&'static str),
+    /// Also for an address without an account, so that nobody can find out who plays.
+    #[error("the email address or the password is wrong")]
+    WrongLogin,
+    #[error("the password is wrong")]
+    WrongPassword,
+    #[error("the code is wrong or has expired")]
+    WrongCode,
+    #[error("the login has expired")]
+    LoginExpired,
+    #[error("too many attempts")]
+    TooMany { retry_after_seconds: u64 },
+    #[error("the server is busy")]
+    Busy,
+    #[error("sign-up is not open: the server cannot send mail")]
+    NoMail,
+    #[error("accounts are unavailable")]
+    Storage,
+}
+
+/// Hashes and dates only; `Debug` is therefore harmless, but still not implemented.
+#[derive(Clone, Serialize, Deserialize)]
+struct Account {
+    player: Uuid,
+    /// Keyed fingerprint of the address.
+    email: String,
+    password: String,
+    created_day: u64,
+    #[serde(default)]
+    logins: Vec<LoginRecord>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct LoginRecord {
+    /// SHA-256 of the token.
+    token: String,
+    created_ms: u64,
+    used_ms: u64,
+}
+impl LoginRecord {
+    fn alive(&self, now: u64) -> bool {
+        now.saturating_sub(self.used_ms) < LOGIN_IDLE_MS
+            && now.saturating_sub(self.created_ms) < LOGIN_LONGEST_MS
+    }
+}
+struct Code {
+    code: Zeroizing<String>,
+    expires_ms: u64,
+    attempts: u32,
+}
+
+/// What a player gets for a correct password. The token is a secret.
+pub struct Login {
+    pub player: Uuid,
+    pub token: String,
+    pub expires_ms: u64,
+}
+
+/// The live logins by token fingerprint. Checked for every new connection, so it never waits
+/// for the disk.
+#[derive(Default)]
+struct Index {
+    logins: HashMap<String, (Uuid, LoginRecord)>,
+    /// Players whose logins were used on a new day; written with the next [`Accounts::flush`].
+    used: HashSet<Uuid>,
+}
+/// Everything that is stored. Only touched on threads that may wait for the disk.
+struct Vault {
+    store: Store,
+    index: Arc<RwLock<Index>>,
+}
+impl Vault {
+    fn put(&mut self, mut account: Account, sync: bool) -> Result<(), Error> {
+        {
+            let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+            for login in &mut account.logins {
+                if let Some((_, known)) = index.logins.get(&login.token) {
+                    login.used_ms = login.used_ms.max(known.used_ms);
+                }
+            }
+        }
+        self.store.put(account.clone(), sync)?;
+        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+        index
+            .logins
+            .retain(|_, (player, _)| *player != account.player);
+        for login in account.logins {
+            index
+                .logins
+                .insert(login.token.clone(), (account.player, login));
+        }
+        Ok(())
+    }
+}
+
+pub struct Accounts {
+    vault: Arc<Mutex<Vault>>,
+    index: Arc<RwLock<Index>>,
+    limits: Mutex<Limits>,
+    /// By address fingerprint and purpose. Lost in a restart; players ask for a new one.
+    codes: Mutex<HashMap<(String, Purpose), Code>>,
+    keys: Keys,
+    hasher: Hasher,
+    mailer: Option<Arc<dyn Mailer>>,
+    /// Mails per day and purpose over all players; protects the mail bill and the sender's
+    /// reputation.
+    mails_per_day: u32,
+    clock: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+fn about(purpose: Purpose) -> &'static str {
+    match purpose {
+        Purpose::Register => "register",
+        Purpose::ResetPassword => "reset",
+    }
+}
+
+impl Accounts {
+    /// Opens or creates the accounts file and its key file. Without a mailer nobody can sign
+    /// up or reset a password, but everybody can log in.
+    pub fn open(
+        path: &Path,
+        key_path: &Path,
+        mailer: Option<Arc<dyn Mailer>>,
+        mails_per_day: u32,
+    ) -> anyhow::Result<Self> {
+        let clock = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        };
+        Self::with_clock(path, key_path, mailer, mails_per_day, Box::new(clock))
+    }
+    pub fn with_clock(
+        path: &Path,
+        key_path: &Path,
+        mailer: Option<Arc<dyn Mailer>>,
+        mails_per_day: u32,
+        clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    ) -> anyhow::Result<Self> {
+        let keys = Keys::open(key_path, !path.exists())?;
+        let store = Store::open(path, &keys.check(), clock())?;
+        let logins = store
+            .accounts()
+            .flat_map(|account| account.logins.iter().map(|login| (account.player, login)))
+            .map(|(player, login)| (login.token.clone(), (player, login.clone())))
+            .collect();
+        let index = Arc::new(RwLock::new(Index {
+            logins,
+            used: HashSet::new(),
+        }));
+        Ok(Self {
+            hasher: Hasher::new(keys.password())?,
+            keys,
+            vault: Arc::new(Mutex::new(Vault {
+                store,
+                index: index.clone(),
+            })),
+            index,
+            limits: Mutex::default(),
+            codes: Mutex::default(),
+            mailer,
+            mails_per_day,
+            clock,
+        })
+    }
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+    /// Runs a step on the stored accounts away from the network threads. Once started it is
+    /// finished even if the caller goes away.
+    async fn stored<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&mut Vault) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let vault = self.vault.clone();
+        tokio::task::spawn_blocking(move || step(&mut lock(&vault)))
+            .await
+            .map_err(|_| Error::Storage)?
+    }
+    /// Uses up one try of every rule, or none of any.
+    fn take(&self, tries: &[(Rule, &[&str])]) -> Result<(), Error> {
+        let now = self.now();
+        let mut limits = lock(&self.limits);
+        for (rule, about) in tries {
+            limits.check(*rule, about, now)?;
+        }
+        for (rule, about) in tries {
+            limits.take(*rule, about, now)?;
+        }
+        Ok(())
+    }
+    fn give_back(&self, tries: &[(Rule, &[&str])]) {
+        let mut limits = lock(&self.limits);
+        for (rule, about) in tries {
+            limits.give_back(*rule, about);
+        }
+    }
+
+    /// Sends a code to the address. The answer is the same whether or not it has an account.
+    pub async fn request_code(
+        &self,
+        email: &str,
+        purpose: Purpose,
+        source: Option<IpAddr>,
+    ) -> Result<(), Error> {
+        let email = Email::parse(email).ok_or(Error::Email)?;
+        let mailer = self.mailer.clone().ok_or(Error::NoMail)?;
+        let id = self.keys.email(&email);
+        // Aliases of one mailbox share its allowance.
+        let mailbox = self.keys.email(&email.mailbox());
+        let source = limits::source(source);
+        let kind = about(purpose);
+        self.take(&[
+            (rules::MAIL_SOURCE, &[&source]),
+            (rules::MAIL_MINUTE, &[&mailbox, kind]),
+            (rules::MAIL_HERE, &[&mailbox, kind, &source]),
+            (rules::MAIL_DAY, &[&mailbox, kind]),
+        ])?;
+        let known = {
+            let id = id.clone();
+            self.stored(move |vault| Ok(vault.store.by_email(&id).is_some()))
+                .await?
+        };
+        if purpose == Purpose::ResetPassword && !known {
+            // Nothing to tell a stranger whose address somebody typed.
+            return Ok(());
+        }
+        // Counted only for mails that are sent, or unknown addresses would use it up.
+        let everybody = Rule::new("mail-everybody", self.mails_per_day, DAY);
+        self.take(&[(everybody, &[kind])])?;
+        let mail = if purpose == Purpose::Register && known {
+            Mail::AlreadyRegistered
+        } else {
+            Mail::code(purpose, self.code(id, purpose)?)
+        };
+        // Queued by the mailer, so the time taken does not tell the cases apart.
+        mailer.send(email, mail);
+        Ok(())
+    }
+    /// The code to send. One that is still good is sent again: a stranger's request must not
+    /// make the owner's mail worthless.
+    fn code(&self, id: String, purpose: Purpose) -> Result<String, Error> {
+        let now = self.now();
+        let mut codes = lock(&self.codes);
+        if let Some(code) = codes.get_mut(&(id.clone(), purpose)) {
+            if code.expires_ms > now {
+                code.expires_ms = now + CODE_LIFETIME_MS;
+                return Ok(code.code.to_string());
+            }
+        }
+        if codes.len() >= CODES {
+            codes.retain(|_, code| code.expires_ms > now);
+            if codes.len() >= CODES {
+                return Err(Error::Busy);
+            }
+        }
+        let digits = keys::digits(CODE_DIGITS).map_err(|_| Error::Storage)?;
+        let code = Code {
+            code: Zeroizing::new(digits.clone()),
+            expires_ms: now + CODE_LIFETIME_MS,
+            attempts: 0,
+        };
+        codes.insert((id, purpose), code);
+        Ok(digits)
+    }
+    /// Uses up a code. Wrong guesses count against the code and against the source.
+    fn redeem(&self, id: &str, purpose: Purpose, code: &str, source: &str) -> Result<(), Error> {
+        let tries: [(Rule, &[&str]); 2] = [
+            (rules::CODE_SOURCE, &[source]),
+            (rules::CODE_HERE, &[id, source]),
+        ];
+        self.take(&tries)?;
+        let now = self.now();
+        let mut codes = lock(&self.codes);
+        let key = (id.to_owned(), purpose);
+        let known = codes.get_mut(&key).ok_or(Error::WrongCode)?;
+        known.attempts += 1;
+        let digits: Zeroizing<String> =
+            Zeroizing::new(code.chars().filter(|c| !c.is_whitespace()).collect());
+        let right = known.expires_ms > now
+            && known.attempts <= CODE_ATTEMPTS
+            && self.keys.same(known.code.as_bytes(), digits.as_bytes());
+        if right || known.attempts >= CODE_ATTEMPTS || known.expires_ms <= now {
+            codes.remove(&key);
+        }
+        drop(codes);
+        if !right {
+            return Err(Error::WrongCode);
+        }
+        self.give_back(&tries);
+        Ok(())
+    }
+    pub async fn register(
+        &self,
+        email: &str,
+        code: &str,
+        password: &str,
+        source: Option<IpAddr>,
+    ) -> Result<Login, Error> {
+        let email = Email::parse(email).ok_or(Error::Email)?;
+        password::check(password, &email)?;
+        let id = self.keys.email(&email);
+        let source = limits::source(source);
+        self.take(&[(rules::WORK_SOURCE, &[&source])])?;
+        // A place first: a busy server must not cost the player their code.
+        let place = self.hasher.place()?;
+        self.redeem(&id, Purpose::Register, code, &source)?;
+        let password = self.hasher.hash(place, password).await?;
+        let now = self.now();
+        self.stored(move |vault| {
+            if vault.store.by_email(&id).is_some() {
+                return Err(Error::WrongCode);
+            }
+            let mut account = Account {
+                player: Uuid::new_v4(),
+                email: id,
+                password,
+                created_day: now / DAY,
+                logins: Vec::new(),
+            };
+            let login = add_login(&mut account, now)?;
+            vault.put(account, true)?;
+            Ok(login)
+        })
+        .await
+    }
+    /// Sets a new password and logs every device out, then this one in.
+    pub async fn reset_password(
+        &self,
+        email: &str,
+        code: &str,
+        password: &str,
+        source: Option<IpAddr>,
+    ) -> Result<Login, Error> {
+        let email = Email::parse(email).ok_or(Error::Email)?;
+        password::check(password, &email)?;
+        let id = self.keys.email(&email);
+        let source = limits::source(source);
+        self.take(&[(rules::WORK_SOURCE, &[&source])])?;
+        let place = self.hasher.place()?;
+        self.redeem(&id, Purpose::ResetPassword, code, &source)?;
+        let password = self.hasher.hash(place, password).await?;
+        let now = self.now();
+        let key = id.clone();
+        let login = self
+            .stored(move |vault| {
+                let account = vault.store.by_email(&key).cloned();
+                let mut account = account.ok_or(Error::WrongCode)?;
+                account.password = password;
+                account.logins.clear();
+                let login = add_login(&mut account, now)?;
+                vault.put(account, true)?;
+                Ok(login)
+            })
+            .await?;
+        let mut limits = lock(&self.limits);
+        limits.forget(rules::LOGIN_HERE, &[&id, &source]);
+        limits.note(rules::LOGGED_IN_HERE, &[&id, &source], now);
+        Ok(login)
+    }
+    pub async fn login(
+        &self,
+        email: &str,
+        password: &str,
+        source: Option<IpAddr>,
+    ) -> Result<Login, Error> {
+        let email = Email::parse(email).ok_or(Error::Email)?;
+        let id = self.keys.email(&email);
+        let source = limits::source(source);
+        let here: &[&str] = &[&id, &source];
+        let known_here = lock(&self.limits).noted(rules::LOGGED_IN_HERE, here, self.now());
+        let by_source: &[&str] = &[&source];
+        let by_account: &[&str] = &[&id];
+        let mut tries = vec![(rules::LOGIN_HERE, here), (rules::LOGIN_SOURCE, by_source)];
+        if !known_here {
+            tries.push((rules::LOGIN_ACCOUNT, by_account));
+        }
+        // Counted before the slow check, or many guesses at once would all get through.
+        self.take(&tries)?;
+        let result = match self.take(&[(rules::WORK_SOURCE, by_source)]) {
+            Ok(()) => self.log_in(&id, password).await,
+            Err(error) => Err(error),
+        };
+        if !matches!(result, Err(Error::WrongLogin)) {
+            self.give_back(&tries);
+        }
+        if result.is_ok() {
+            lock(&self.limits).note(rules::LOGGED_IN_HERE, here, self.now());
+        }
+        result
+    }
+    async fn log_in(&self, id: &str, password: &str) -> Result<Login, Error> {
+        let place = self.hasher.place()?;
+        let key = id.to_owned();
+        let known = self
+            .stored(move |vault| Ok(vault.store.by_email(&key).map(|a| a.password.clone())))
+            .await?;
+        let right = self.hasher.verify(place, password, known.clone()).await?;
+        let known = known.filter(|_| right).ok_or(Error::WrongLogin)?;
+        let renewed = if self.hasher.outdated(&known) {
+            Some(self.hasher.hash(self.hasher.place()?, password).await?)
+        } else {
+            None
+        };
+        let now = self.now();
+        let key = id.to_owned();
+        self.stored(move |vault| {
+            // The password may have been changed or the account deleted meanwhile.
+            let account = vault.store.by_email(&key).cloned();
+            let mut account = account
+                .filter(|account| account.password == known)
+                .ok_or(Error::WrongLogin)?;
+            account.password = renewed.unwrap_or(known);
+            let login = add_login(&mut account, now)?;
+            vault.put(account, true)?;
+            Ok(login)
+        })
+        .await
+    }
+    /// The player behind a login token. Never waits for the disk.
+    pub fn player(&self, token: &str) -> Result<Uuid, Error> {
+        let now = self.now();
+        let token = keys::fingerprint(token);
+        let (player, used_ms) = {
+            let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+            let (player, login) = index.logins.get(&token).ok_or(Error::LoginExpired)?;
+            if !login.alive(now) {
+                return Err(Error::LoginExpired);
+            }
+            (*player, login.used_ms)
+        };
+        if now.saturating_sub(used_ms) >= DAY {
+            let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, login)) = index.logins.get_mut(&token) {
+                login.used_ms = now;
+                index.used.insert(player);
+            }
+        }
+        Ok(player)
+    }
+    /// Stores which logins were used lately. Call it now and then; a crash before it only
+    /// makes a login end up to a day early.
+    pub fn flush(&self) {
+        let mut vault = lock(&self.vault);
+        let used = {
+            let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut index.used)
+        };
+        for player in used {
+            if let Some(account) = vault.store.by_player(player).cloned() {
+                // A failure is logged where it happens, and tomorrow is another day.
+                let _ = vault.put(account, false);
+            }
+        }
+    }
+    /// Checks token and password of a sensitive request; returns the account it was for.
+    async fn confirm(
+        &self,
+        token: &str,
+        password: &str,
+        source: Option<IpAddr>,
+    ) -> Result<Account, Error> {
+        let player = self.player(token)?;
+        let (id, source) = (player.to_string(), limits::source(source));
+        self.take(&[
+            (rules::WORK_SOURCE, &[&source]),
+            (rules::WORK_PLAYER, &[&id]),
+        ])?;
+        let tries: [(Rule, &[&str]); 1] = [(rules::PASSWORD_AGAIN, &[&id])];
+        self.take(&tries)?;
+        let result = async {
+            let place = self.hasher.place()?;
+            let account = self
+                .stored(move |vault| {
+                    let account = vault.store.by_player(player).cloned();
+                    account.ok_or(Error::LoginExpired)
+                })
+                .await?;
+            let known = Some(account.password.clone());
+            if self.hasher.verify(place, password, known).await? {
+                Ok(account)
+            } else {
+                Err(Error::WrongPassword)
+            }
+        }
+        .await;
+        if !matches!(result, Err(Error::WrongPassword)) {
+            self.give_back(&tries);
+        }
+        result
+    }
+    /// Logs every device out and returns a new login for this one.
+    pub async fn change_password(
+        &self,
+        token: &str,
+        old: &str,
+        new: &str,
+        source: Option<IpAddr>,
+    ) -> Result<Login, Error> {
+        password::check_alone(new)?;
+        let before = self.confirm(token, old, source).await?;
+        // Only the fingerprint is known here, which is enough for the address itself.
+        if Email::parse(new).is_some_and(|email| self.keys.email(&email) == before.email) {
+            return Err(password::LIKE_THE_ADDRESS);
+        }
+        let password = self.hasher.hash(self.hasher.place()?, new).await?;
+        let now = self.now();
+        self.stored(move |vault| {
+            let account = vault.store.by_player(before.player).cloned();
+            let mut account = account
+                .filter(|account| account.password == before.password)
+                .ok_or(Error::WrongPassword)?;
+            account.password = password;
+            account.logins.clear();
+            let login = add_login(&mut account, now)?;
+            vault.put(account, true)?;
+            Ok(login)
+        })
+        .await
+    }
+    /// Ends this login or all of the account's. An unknown token is already logged out.
+    pub async fn logout(&self, token: &str, everywhere: bool) -> Result<Option<Uuid>, Error> {
+        let token = keys::fingerprint(token);
+        let player = {
+            let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+            index.logins.get(&token).map(|(player, _)| *player)
+        };
+        let Some(player) = player else {
+            return Ok(None);
+        };
+        self.stored(move |vault| {
+            if let Some(mut account) = vault.store.by_player(player).cloned() {
+                account
+                    .logins
+                    .retain(|login| !everywhere && login.token != token);
+                vault.put(account, true)?;
+            }
+            Ok(Some(player))
+        })
+        .await
+    }
+    /// Checks a request to delete the account and returns the player to be deleted.
+    pub async fn confirm_deletion(
+        &self,
+        token: &str,
+        password: &str,
+        source: Option<IpAddr>,
+    ) -> Result<Uuid, Error> {
+        Ok(self.confirm(token, password, source).await?.player)
+    }
+    /// Removes the account for good, also from the history in the file.
+    pub async fn delete(&self, player: Uuid) -> Result<(), Error> {
+        self.stored(move |vault| {
+            let mut index = vault.index.write().unwrap_or_else(PoisonError::into_inner);
+            index.logins.retain(|_, (owner, _)| *owner != player);
+            drop(index);
+            vault.store.delete(player)
+        })
+        .await
+    }
+}
+impl Drop for Accounts {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+fn add_login(account: &mut Account, now: u64) -> Result<Login, Error> {
+    account.logins.retain(|login| login.alive(now));
+    account.logins.sort_by_key(|login| login.used_ms);
+    while account.logins.len() >= LOGINS_PER_ACCOUNT {
+        account.logins.remove(0);
+    }
+    let token = keys::token().map_err(|_| Error::Storage)?;
+    account.logins.push(LoginRecord {
+        token: keys::fingerprint(&token),
+        created_ms: now,
+        used_ms: now,
+    });
+    Ok(Login {
+        player: account.player,
+        token,
+        expires_ms: now + LOGIN_LONGEST_MS,
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -20,6 +20,9 @@ pub struct PlayerProfile {
     pub recent_credit_violations: u32,
     pub completed_since_credit_recovery: u32,
     pub credit_suspended_until_ms: u64,
+    /// Players this one does not want on their team.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<PlayerId>,
 }
 impl Default for PlayerProfile {
     fn default() -> Self {
@@ -34,6 +37,7 @@ impl Default for PlayerProfile {
             recent_credit_violations: 0,
             completed_since_credit_recovery: 0,
             credit_suspended_until_ms: 0,
+            blocked: Vec::new(),
         }
     }
 }
@@ -69,6 +73,9 @@ pub struct MatchRecord {
 pub struct Changes {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<PlayerId, PlayerProfile>,
+    /// Players who deleted their account. Nothing of them may stay in the store.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<PlayerId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub opened: Vec<MatchRecord>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -76,7 +83,10 @@ pub struct Changes {
 }
 impl Changes {
     pub fn is_empty(&self) -> bool {
-        self.profiles.is_empty() && self.opened.is_empty() && self.closed.is_empty()
+        self.profiles.is_empty()
+            && self.deleted.is_empty()
+            && self.opened.is_empty()
+            && self.closed.is_empty()
     }
 }
 
@@ -89,7 +99,8 @@ pub trait PlayerProfileProvider: Send + Sync {
         expected: Option<PlayerProfile>,
         updated: PlayerProfile,
     ) -> Result<(), ProfileError>;
-    /// Stores one step. Providers without match storage only keep the profiles.
+    /// Stores one step. Providers without match storage only keep the profiles, and have to
+    /// override this to support deletion.
     async fn commit(&self, changes: &Changes) -> Result<(), ProfileError> {
         for (player, profile) in &changes.profiles {
             self.save(*player, None, profile.clone()).await?;
@@ -124,6 +135,12 @@ impl PlayerProfileProvider for MemoryProfileProvider {
             }
         }
         profiles.insert(player, updated);
+        Ok(())
+    }
+    async fn commit(&self, changes: &Changes) -> Result<(), ProfileError> {
+        let mut profiles = self.inner.write();
+        profiles.extend(changes.profiles.clone());
+        profiles.retain(|player, _| !changes.deleted.contains(player));
         Ok(())
     }
 }

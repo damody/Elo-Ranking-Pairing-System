@@ -129,6 +129,7 @@ fn build_match(
                 mode: QueueMode::FiveVsFive,
                 search_delta: SEARCH_DELTA,
                 wait_seconds: 0,
+                blocked: Vec::new(),
             });
             offset += size;
         }

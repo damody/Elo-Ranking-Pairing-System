@@ -85,16 +85,18 @@ fn main() -> anyhow::Result<()> {
         match arg.as_str() {
             "--seed" => seed = number()?,
             "--workers" => workers = number()?.clamp(1, 24) as usize,
-            "players" | "bots" | "strength" | "ratings" | "premades" => reports.push(arg),
+            "players" | "bots" | "strength" | "blocks" | "ratings" | "premades" => reports.push(arg),
             _ => anyhow::bail!(
-                "Usage: erps-sim [players] [bots] [strength] [ratings] [premades] [--seed N] [--workers N]"
+                "Usage: erps-sim [players] [bots] [strength] [blocks] [ratings] [premades] [--seed N] [--workers N]"
             ),
         }
     }
     if reports.is_empty() {
-        reports = ["players", "bots", "strength", "ratings", "premades"]
-            .map(String::from)
-            .into();
+        reports = [
+            "players", "bots", "strength", "blocks", "ratings", "premades",
+        ]
+        .map(String::from)
+        .into();
     }
     for report in reports {
         match report.as_str() {
@@ -144,6 +146,26 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 print("Bots of unknown strength", run_all(scenarios, workers));
+            }
+            "blocks" => {
+                let mut scenarios = Vec::new();
+                for (bots, counts) in [(true, [10, 30, 100, 500]), (false, [30, 100, 500, 5_000])] {
+                    for online in counts {
+                        for (name, blocked, from) in [
+                            ("nobody blocks", 0, 1.0),
+                            ("everybody blocks 3", 3, 1.0),
+                            ("everybody blocks 3 of the same 10%", 3, 0.1),
+                        ] {
+                            let mut s = scenario(online, seed);
+                            s.config.bot_fill.enabled = bots;
+                            s.blocked_players = blocked;
+                            s.blocked_from = from;
+                            let kind = if bots { "bots" } else { "people only" };
+                            scenarios.push((format!("{online} online, {kind}, {name}"), s));
+                        }
+                    }
+                }
+                print("Blocked players", run_all(scenarios, workers));
             }
             "ratings" => {
                 let mut scenarios = Vec::new();

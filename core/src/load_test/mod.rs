@@ -444,6 +444,7 @@ fn candidate_for(group: &[&Party], mode: QueueMode) -> Option<crate::matching::C
             mode,
             search_delta: 600,
             wait_seconds: 0,
+            blocked: Vec::new(),
         })
         .collect();
     engine::round(&tickets, mode, MatchPolicy::default(), 1)

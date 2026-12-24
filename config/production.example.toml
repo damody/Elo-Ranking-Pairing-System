@@ -22,9 +22,14 @@ graceful_shutdown_seconds = 10
 
 # Ratings, credit and running matches survive a restart in this file. Back it up.
 state_path = "C:/secure/erps/state.jsonl"
-# "device": the game client keeps a random secret and the player ID is derived from it.
+# Players log in with email address and password; build the server with --features accounts.
 # Ignored when ERPS_AUTH_TOKEN_MAP is set.
-player_auth = "device"
+player_auth = "account"
+accounts_path = "C:/secure/erps/accounts.jsonl"
+# Created at the first start. Without this file nobody can log in any more: back it up, but
+# never in the same place as the accounts.
+accounts_key_path = "C:/secure/erps-key/accounts.key"
+mails_per_day = 500
 
 # These are trusted ceilings. A registering game server may report lower
 # capacity/max_instances, but cannot raise them or change the approved costs.

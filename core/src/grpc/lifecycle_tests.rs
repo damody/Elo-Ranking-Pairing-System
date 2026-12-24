@@ -646,7 +646,7 @@ fn malformed_reports_change_nothing() {
         other
     };
     let match_id = MatchId::from_str(&launch.match_id).unwrap();
-    let mut code = |game: &mut Game, server, match_id, outcome, team, leavers: &[&str]| {
+    let code = |game: &mut Game, server, match_id, outcome, team, leavers: &[&str]| {
         game.report(server, match_id, outcome, team, leavers)
             .unwrap_err()
             .code()
@@ -781,7 +781,7 @@ fn a_restart_keeps_ratings_and_running_matches() {
     assert_eq!(opened.len(), 1);
 
     let mut next = Game::new(ErpsConfig::default());
-    next.state.restore(opened);
+    next.state.restore(opened, BTreeMap::new());
     next.check();
     let state = next.state.client_state(player(2));
     assert_eq!(
@@ -801,6 +801,114 @@ fn a_restart_keeps_ratings_and_running_matches() {
     let stored = next.state.unsaved();
     assert_eq!(stored.closed, [match_id]);
     assert_eq!(stored.profiles.len(), 10);
+}
+/// A result can arrive before anybody reconnected; it must build on the stored ratings.
+#[test]
+fn a_restart_does_not_reset_players_who_stay_away() {
+    let (mut game, server) = Game::with_server(ErpsConfig::default(), 5);
+    game.solos(10, QueueMode::FiveVsFive);
+    let (match_id, launch) = game.start(server);
+    let stored = |id: &PlayerId| {
+        let mut profile = PlayerProfile::default();
+        profile.ratings.insert(QueueMode::FiveVsFive, 1500);
+        profile.completed_matches.insert(QueueMode::FiveVsFive, 30);
+        profile.blocked = vec![player(77)];
+        (*id, profile)
+    };
+    let players = (0..10).map(|n| stored(&player(n))).collect();
+    let mut next = Game::new(ErpsConfig::default());
+    next.state.restore(game.state.unsaved().opened, players);
+    next.server(1, 5);
+    next.report(server, match_id, pb::MatchOutcome::TeamWon, 0, &[])
+        .unwrap();
+    let saved = next.state.unsaved().profiles;
+    let winner = &saved[&PlayerId::from_str(&launch.teams[0].player_ids[0]).unwrap()];
+    assert_eq!(winner.ratings[&QueueMode::FiveVsFive], 1510);
+    assert_eq!(winner.completed_matches[&QueueMode::FiveVsFive], 31);
+    assert_eq!(winner.blocked, [player(77)]);
+    next.state.saved();
+    // Nobody ever comes back: they are forgotten, not kept forever.
+    next.wait(901_000);
+    assert!(next.state.credit.is_empty() && next.state.blocked.is_empty());
+}
+#[test]
+fn a_no_show_sends_the_others_back_with_their_waiting_time() {
+    let (mut game, server) = Game::with_server(ErpsConfig::default(), 5);
+    let duo = game.party(0, 2);
+    let trio = game.party(2, 3);
+    let (other_duo, other_trio) = (game.party(5, 2), game.party(7, 3));
+    for party in [duo, trio, other_duo] {
+        game.queue(party, QueueMode::FiveVsFive);
+    }
+    game.wait(40_000);
+    game.queue(other_trio, QueueMode::FiveVsFive);
+    let (match_id, _) = game.start(server);
+    game.wait(300_000);
+    // Player 3 never locked a hero; player 5 lost the connection meanwhile.
+    let token = game.state.current_session[&player(5)].clone();
+    game.state.unwatch(player(5), &token);
+    let absent = player(3).to_string();
+    game.report(server, match_id, pb::MatchOutcome::NoContest, 0, &[&absent])
+        .unwrap();
+    game.check();
+    let state = |game: &Game, party| game.state.parties[&party].state;
+    assert_eq!(state(&game, duo), PartyState::Queued);
+    assert_eq!(state(&game, other_trio), PartyState::Queued);
+    assert_eq!(
+        state(&game, trio),
+        PartyState::Idle,
+        "one of them was missing"
+    );
+    assert_eq!(state(&game, other_duo), PartyState::Idle, "nobody to ask");
+    let waited = |party| {
+        let ticket = &game.state.tickets[&party];
+        (game.clock.now_ms() - ticket.queued_since_ms) / 1000
+    };
+    assert_eq!((waited(duo), waited(other_trio)), (40, 0));
+    assert_eq!(game.state.credit[&player(3)], 90);
+    // They can still leave the queue like anybody else.
+    game.state.leave_queue(duo);
+    game.check();
+
+    // A crash of the match server is nobody's fault and nobody is queued without asking.
+    let (mut game, server) = Game::with_server(ErpsConfig::default(), 5);
+    game.solos(10, QueueMode::FiveVsFive);
+    let (match_id, _) = game.start(server);
+    game.report(server, match_id, pb::MatchOutcome::NoContest, 0, &[])
+        .unwrap();
+    assert!(game.state.tickets.is_empty());
+    game.check();
+}
+#[test]
+fn block_lists_are_short_private_and_kept() {
+    let (mut game, server) = Game::with_server(bots(), 5);
+    game.solos(4, QueueMode::FiveVsFive);
+    let state = &mut game.state;
+    assert!(state.set_blocked(player(0), player(0), true).is_err());
+    for other in [1, 2, 2, 3] {
+        state.set_blocked(player(0), player(other), true).unwrap();
+    }
+    assert!(state.set_blocked(player(0), player(4), true).is_err());
+    state.set_blocked(player(0), player(3), false).unwrap();
+    state.set_blocked(player(0), player(3), false).unwrap();
+    assert_eq!(
+        state.client_state(player(0)).blocked_player_ids,
+        [player(1).to_string(), player(2).to_string()]
+    );
+    assert!(state.client_state(player(1)).blocked_player_ids.is_empty());
+    assert_eq!(
+        state.unsaved().profiles[&player(0)].blocked,
+        [player(1), player(2)]
+    );
+    game.wait(61_000);
+    game.accept_all();
+    let launch = game.launches(server).remove(0);
+    let side = |n: usize| {
+        let id = player(n).to_string();
+        launch.teams[0].player_ids.contains(&id)
+    };
+    assert_ne!(side(0), side(1));
+    assert_ne!(side(0), side(2));
 }
 #[test]
 fn ids_of_two_processes_differ() {
@@ -1129,7 +1237,8 @@ fn restored_matches_keep_their_bots() {
     let launch = game.launches(server).remove(0);
     game.publish(server, &launch);
     let mut next = Game::new(bots());
-    next.state.restore(game.state.unsaved().opened);
+    next.state
+        .restore(game.state.unsaved().opened, BTreeMap::new());
     next.check();
     let proposal = next.state.proposals.values().next().unwrap();
     assert_eq!(proposal.mode, QueueMode::FiveVsFive);

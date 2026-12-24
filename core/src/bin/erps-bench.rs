@@ -354,6 +354,7 @@ fn rounds(players: usize) {
                     wait_seconds,
                 ),
                 wait_seconds,
+                blocked: Vec::new(),
             });
             next += size as u128;
         }

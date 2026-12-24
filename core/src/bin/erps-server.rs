@@ -46,10 +46,16 @@ async fn main() -> anyhow::Result<()> {
     let servers = servers
         .map(|text| StaticServerTokenValidator::from_json(&text))
         .transpose()?;
+    if players.is_none() && config.player_auth == PlayerAuth::Account {
+        #[cfg(feature = "accounts")]
+        return serve_accounts(address, config, servers, shutdown).await;
+        #[cfg(not(feature = "accounts"))]
+        anyhow::bail!("player_auth = \"account\" needs a build with --features accounts");
+    }
     let players: Option<Arc<dyn TokenValidator>> = match (players, config.player_auth) {
         (Some(text), _) => Some(Arc::new(StaticTokenValidator::from_json(&text)?)),
         (None, PlayerAuth::Device) => Some(Arc::new(DeviceTokenValidator)),
-        (None, PlayerAuth::Development) => None,
+        (None, PlayerAuth::Development | PlayerAuth::Account) => None,
     };
     match (players, servers) {
         (Some(players), Some(servers)) => {
@@ -61,4 +67,40 @@ async fn main() -> anyhow::Result<()> {
             "ERPS_SERVER_AUTH_TOKEN_MAP needs ERPS_AUTH_TOKEN_MAP or player_auth = \"device\""
         ),
     }
+}
+
+#[cfg(feature = "accounts")]
+async fn serve_accounts(
+    address: std::net::SocketAddr,
+    config: erps::ErpsConfig,
+    servers: Option<StaticServerTokenValidator>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    use erps::grpc::{DevelopmentTokenValidator, ServerTokenValidator};
+    use erps_accounts::{
+        mail::{Mailer, Outbox},
+        Accounts,
+    };
+    let servers: Arc<dyn ServerTokenValidator> = match servers {
+        Some(servers) => Arc::new(servers),
+        None if config.allow_development_plaintext && config.tls_certificate_path.is_none() => {
+            Arc::new(DevelopmentTokenValidator)
+        }
+        None => anyhow::bail!("ERPS_SERVER_AUTH_TOKEN_MAP is required"),
+    };
+    let mailer = config.mail_outbox_path.as_ref().map(|path| {
+        eprintln!("WARNING: mails with codes are written to a file, not sent");
+        Arc::new(Outbox::new(path)) as Arc<dyn Mailer>
+    });
+    if mailer.is_none() {
+        eprintln!("WARNING: no mail service; sign-up and password reset are closed");
+    }
+    let path = |path: &Option<String>| std::path::PathBuf::from(path.clone().unwrap_or_default());
+    let accounts = Accounts::open(
+        &path(&config.accounts_path),
+        &path(&config.accounts_key_path),
+        mailer,
+        config.mails_per_day,
+    )?;
+    erps::grpc::serve_with_accounts(address, config, Arc::new(accounts), servers, shutdown).await
 }

@@ -31,6 +31,8 @@ path = "src/bin/erps-test-fixture.rs"
 anyhow.workspace = true
 async-trait.workspace = true
 crossbeam-channel.workspace = true
+# Behind a feature: the game server's lock file must not grow by the password hashing.
+erps-accounts = { path = "../accounts", optional = true }
 erps-proto = { path = "../proto" }
 erps-client = { path = "../client" }
 parking_lot.workspace = true
@@ -51,6 +53,10 @@ tracing.workspace = true
 unicode-normalization.workspace = true
 uuid.workspace = true
 
+[[test]]
+name = "accounts"
+required-features = ["accounts"]
+
 [dev-dependencies]
 proptest.workspace = true
 rcgen = "0.13"
@@ -59,4 +65,5 @@ tempfile = "3"
 
 [features]
 default = []
+accounts = ["dep:erps-accounts"]
 otel = ["dep:opentelemetry"]

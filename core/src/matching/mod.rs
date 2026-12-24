@@ -46,6 +46,17 @@ pub struct PartyTicket {
     pub mode: QueueMode,
     pub search_delta: i32,
     pub wait_seconds: u64,
+    /// Players the members do not want on their own team.
+    pub blocked: Vec<PlayerId>,
+}
+impl PartyTicket {
+    /// Whether these two parties must not be on the same team.
+    pub fn avoids(&self, other: &PartyTicket) -> bool {
+        let blocks = |a: &PartyTicket, b: &PartyTicket| {
+            a.blocked.iter().any(|player| b.members.contains(player))
+        };
+        blocks(self, other) || blocks(other, self)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {

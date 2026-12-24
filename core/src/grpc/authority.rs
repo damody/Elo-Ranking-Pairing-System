@@ -94,6 +94,8 @@ pub(super) struct AuthorityState {
     pub(super) match_access: BTreeMap<MatchId, MatchAccess>,
     /// Running matches whose server is gone, and when they end without a result.
     pub(super) lost_matches: BTreeMap<MatchId, u64>,
+    /// Players somebody does not want on their own team.
+    pub(super) blocked: BTreeMap<PlayerId, Vec<PlayerId>>,
     pub(super) credit: BTreeMap<PlayerId, u8>,
     pub(super) recent_credit_violations: BTreeMap<PlayerId, u32>,
     pub(super) credit_suspended_until: BTreeMap<PlayerId, u64>,
@@ -101,6 +103,9 @@ pub(super) struct AuthorityState {
     pub(super) ratings: BTreeMap<(PlayerId, QueueMode), i32>,
     pub(super) completed_games: BTreeMap<(PlayerId, QueueMode), u32>,
     pub(super) pending_profile_saves: BTreeMap<PlayerId, PlayerProfile>,
+    pending_deleted: Vec<PlayerId>,
+    /// Players whose account is being deleted; they cannot connect meanwhile.
+    pub(super) leaving: BTreeSet<PlayerId>,
     pending_opened: Vec<MatchRecord>,
     pending_closed: Vec<MatchId>,
     pub(super) player_match: BTreeMap<PlayerId, MatchId>,
@@ -158,6 +163,7 @@ impl AuthorityState {
             proposal_tickets: BTreeMap::new(),
             match_access: BTreeMap::new(),
             lost_matches: BTreeMap::new(),
+            blocked: BTreeMap::new(),
             credit: BTreeMap::new(),
             recent_credit_violations: BTreeMap::new(),
             credit_suspended_until: BTreeMap::new(),
@@ -165,6 +171,8 @@ impl AuthorityState {
             ratings: BTreeMap::new(),
             completed_games: BTreeMap::new(),
             pending_profile_saves: BTreeMap::new(),
+            pending_deleted: Vec::new(),
+            leaving: BTreeSet::new(),
             pending_opened: Vec::new(),
             pending_closed: Vec::new(),
             player_match: BTreeMap::new(),
@@ -191,8 +199,20 @@ impl AuthorityState {
     // ---- stored state -------------------------------------------------------------------
 
     /// Continues matches that were running when the previous process stopped.
-    pub(super) fn restore(&mut self, records: Vec<MatchRecord>) {
+    /// Continues matches of the previous process. `profiles` must hold all their players: a
+    /// result may arrive before a player reconnects, and saving it needs their old values.
+    pub(super) fn restore(
+        &mut self,
+        records: Vec<MatchRecord>,
+        profiles: BTreeMap<PlayerId, PlayerProfile>,
+    ) {
         let now = self.now_ms();
+        for (player, profile) in profiles {
+            self.know(player, profile);
+            // The idle sweep forgets those who never come back.
+            self.last_seen.insert(player, now);
+            self.offline.insert(player);
+        }
         for record in records {
             let candidate = Candidate {
                 tickets: record.tickets,
@@ -234,17 +254,20 @@ impl AuthorityState {
     pub(super) fn unsaved(&self) -> Changes {
         Changes {
             profiles: self.pending_profile_saves.clone(),
+            deleted: self.pending_deleted.clone(),
             opened: self.pending_opened.clone(),
             closed: self.pending_closed.clone(),
         }
     }
     pub(super) fn has_unsaved(&self) -> bool {
         !(self.pending_profile_saves.is_empty()
+            && self.pending_deleted.is_empty()
             && self.pending_opened.is_empty()
             && self.pending_closed.is_empty())
     }
     pub(super) fn saved(&mut self) {
         self.pending_profile_saves.clear();
+        self.pending_deleted.clear();
         self.pending_opened.clear();
         self.pending_closed.clear();
     }
@@ -311,7 +334,12 @@ impl AuthorityState {
         // Streams of the previous connection end when their sender goes away.
         self.events.remove(&player);
         self.live_streams.remove(&player);
-        // What is in memory is newer than what was loaded before this request got its turn.
+        self.know(player, profile);
+        token
+    }
+    /// Takes over a stored profile. What is in memory is newer than what was loaded before
+    /// this request got its turn.
+    fn know(&mut self, player: PlayerId, profile: PlayerProfile) {
         if !self.credit.contains_key(&player) {
             self.credit.insert(player, profile.credit);
             self.recent_credit_violations
@@ -328,8 +356,10 @@ impl AuthorityState {
             for (mode, completed) in profile.completed_matches {
                 self.completed_games.insert((player, mode), completed);
             }
+            if !profile.blocked.is_empty() {
+                self.blocked.insert(player, profile.blocked);
+            }
         }
-        token
     }
     /// The player behind a session token; also notes that they are still around.
     pub(super) fn player(&mut self, token: &str) -> Result<PlayerId, Status> {
@@ -455,6 +485,81 @@ impl AuthorityState {
         }
         Ok((party_id, revision))
     }
+    /// Removes a player from memory. They must not be in a party, a proposal or a match.
+    fn drop_player(&mut self, player: PlayerId) {
+        for token in self.player_sessions.remove(&player).unwrap_or_default() {
+            self.sessions.remove(&token);
+        }
+        self.current_session.remove(&player);
+        self.last_seen.remove(&player);
+        self.offline.remove(&player);
+        self.events.remove(&player);
+        self.request_cache.remove(&player);
+        self.credit.remove(&player);
+        self.blocked.remove(&player);
+        self.recent_credit_violations.remove(&player);
+        self.credit_suspended_until.remove(&player);
+        self.completed_since_credit_recovery.remove(&player);
+        for mode in MODES {
+            self.ratings.remove(&(player, mode));
+            self.completed_games.remove(&(player, mode));
+        }
+        self.disconnect_deadlines.remove(&player);
+    }
+    /// Closes every connection of a player whose login ended. Party and queue get the usual
+    /// time to come back; a running match goes on.
+    #[cfg(any(feature = "accounts", test))]
+    pub(super) fn end_sessions(&mut self, player: PlayerId) {
+        for token in self.player_sessions.remove(&player).unwrap_or_default() {
+            self.sessions.remove(&token);
+        }
+        // The streams end with their sender.
+        self.events.remove(&player);
+        self.live_streams.remove(&player);
+        if self.current_session.remove(&player).is_some() {
+            self.offline.insert(player);
+            self.disconnect_deadlines.insert(
+                player,
+                self.now_ms()
+                    .saturating_add(self.config.disconnect_grace_seconds.saturating_mul(1000)),
+            );
+        }
+    }
+    /// Deletes a player for good. Does nothing and returns `false` while others depend on
+    /// them in a match.
+    #[cfg(any(feature = "accounts", test))]
+    pub(super) fn forget(&mut self, player: PlayerId) -> bool {
+        if self.player_match.contains_key(&player) || self.player_proposal.contains_key(&player) {
+            return false;
+        }
+        if let Some(party_id) = self.player_party.get(&player).copied() {
+            self.leave_queue(party_id);
+        }
+        let _ = self.leave_party(player);
+        self.end_sessions(player);
+        self.drop_player(player);
+        self.pending_profile_saves.remove(&player);
+        self.pending_deleted.push(player);
+        self.leaving.insert(player);
+        // Nobody can meet them again; free the places they take in block lists.
+        let mut changed = Vec::new();
+        for (owner, list) in &mut self.blocked {
+            if list.contains(&player) {
+                list.retain(|other| *other != player);
+                changed.push(*owner);
+            }
+        }
+        self.blocked.retain(|_, list| !list.is_empty());
+        for owner in changed {
+            self.save_profile(owner);
+        }
+        true
+    }
+    /// Whether a deletion has been stored.
+    #[cfg(any(feature = "accounts", test))]
+    pub(super) fn forgotten(&self, player: PlayerId) -> bool {
+        !self.pending_deleted.contains(&player)
+    }
     /// Forgets players nobody has heard from, and leftovers nothing refers to.
     fn sweep(&mut self, now: u64) {
         let idle_ms = self.config.session_idle_seconds.saturating_mul(1000);
@@ -477,22 +582,7 @@ impl AuthorityState {
             {
                 continue;
             }
-            for token in self.player_sessions.remove(&player).unwrap_or_default() {
-                self.sessions.remove(&token);
-            }
-            self.current_session.remove(&player);
-            self.last_seen.remove(&player);
-            self.offline.remove(&player);
-            self.events.remove(&player);
-            self.request_cache.remove(&player);
-            self.credit.remove(&player);
-            self.recent_credit_violations.remove(&player);
-            self.credit_suspended_until.remove(&player);
-            self.completed_since_credit_recovery.remove(&player);
-            for mode in MODES {
-                self.ratings.remove(&(player, mode));
-                self.completed_games.remove(&(player, mode));
-            }
+            self.drop_player(player);
         }
         let parties = &self.parties;
         self.invites
@@ -545,7 +635,37 @@ impl AuthorityState {
                 .get(&player)
                 .copied()
                 .unwrap_or(0),
+            blocked: self.blocked.get(&player).cloned().unwrap_or_default(),
         }
+    }
+    /// Adds or removes a player nobody else learns about; matching keeps the two on
+    /// different teams unless they queue in the same party.
+    pub(super) fn set_blocked(
+        &mut self,
+        player: PlayerId,
+        other: PlayerId,
+        block: bool,
+    ) -> Result<(), Status> {
+        if player == other {
+            return Err(Status::invalid_argument("nobody can block themselves"));
+        }
+        let list = self.blocked.entry(player).or_default();
+        let known = list.contains(&other);
+        if block && !known && list.len() >= self.config.maximum_blocked_players {
+            return Err(Status::failed_precondition("the block list is full"));
+        }
+        list.retain(|id| *id != other);
+        if block {
+            list.push(other);
+        }
+        if list.is_empty() {
+            self.blocked.remove(&player);
+        }
+        if block != known {
+            self.save_profile(player);
+            self.match_again = true;
+        }
+        Ok(())
     }
     fn save_profile(&mut self, player: PlayerId) {
         let profile = self.current_profile(player);
@@ -722,6 +842,13 @@ impl AuthorityState {
             proposal_deadline_ms: proposal.map_or(0, |proposal| proposal.deadline as i64),
             current_match: self.current_match(player),
             queued_since_ms: ticket.map_or(0, |ticket| ticket.queued_since_ms as i64),
+            blocked_player_ids: self
+                .blocked
+                .get(&player)
+                .into_iter()
+                .flatten()
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 
@@ -854,6 +981,13 @@ impl AuthorityState {
                     mode,
                     search_delta: self.search_delta(wait_seconds),
                     wait_seconds,
+                    blocked: roster
+                        .members
+                        .iter()
+                        .filter_map(|player| self.blocked.get(player))
+                        .flatten()
+                        .copied()
+                        .collect(),
                 })
             })
             .collect()
@@ -1819,6 +1953,42 @@ impl AuthorityState {
         );
         self.tell_cancelled(server_id, match_id);
     }
+    /// Parties to put back into the queue because somebody else let the match fall through.
+    /// The waiting time goes on from where it stopped when the match was found. A party with
+    /// a missing or disconnected member has to queue again by itself.
+    fn requeue_after_no_show(
+        &self,
+        outcome: &Outcome,
+        proposal: &Proposal,
+        leavers: &BTreeSet<PlayerId>,
+    ) -> BTreeMap<PartyId, TicketRecord> {
+        if !matches!(outcome, Outcome::NoContest { .. }) || leavers.is_empty() {
+            return BTreeMap::new();
+        }
+        let found_at = proposal
+            .deadline
+            .saturating_sub(self.config.ready_timeout_seconds * 1000);
+        let since_then = self.now_ms().saturating_sub(found_at);
+        self.proposal_tickets
+            .get(&proposal.id)
+            .into_iter()
+            .flatten()
+            .filter(|(party_id, _)| {
+                self.parties.get(party_id).is_some_and(|party| {
+                    party.members.iter().all(|player| {
+                        !leavers.contains(player)
+                            && self.live_streams.contains_key(player)
+                            && !self.suspended(*player)
+                    })
+                })
+            })
+            .map(|(party_id, ticket)| {
+                let mut ticket = ticket.clone();
+                ticket.queued_since_ms += since_then;
+                (*party_id, ticket)
+            })
+            .collect()
+    }
     /// Applies a result and frees the players and the server. The only way a match ends.
     fn settle(&mut self, match_id: MatchId, outcome: Outcome) {
         let Some((server_id, proposal_id)) = self.launches.remove(&match_id) else {
@@ -1857,9 +2027,16 @@ impl AuthorityState {
             self.player_match.remove(player);
             self.player_proposal.remove(player);
         }
+        let mut again = self.requeue_after_no_show(&outcome, &proposal, &leavers);
         for party_id in proposal.parties.values().copied().collect::<BTreeSet<_>>() {
             if let Some(party) = self.parties.get_mut(&party_id) {
-                party.state = PartyState::Idle;
+                party.state = match again.remove(&party_id) {
+                    Some(ticket) => {
+                        self.tickets.insert(party_id, ticket);
+                        PartyState::Queued
+                    }
+                    None => PartyState::Idle,
+                };
                 party.revision = party.revision.saturating_add(1);
                 self.emit_party(party_id);
             }

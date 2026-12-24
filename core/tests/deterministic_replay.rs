@@ -18,6 +18,7 @@ fn fixture() -> CandidateSnapshot {
                 mode: QueueMode::OneVsOne,
                 search_delta: 100,
                 wait_seconds: 0,
+                blocked: Vec::new(),
             })
             .collect(),
     )

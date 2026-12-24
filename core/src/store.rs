@@ -30,6 +30,8 @@ pub struct FileStore {
     inner: Arc<Inner>,
 }
 struct Inner {
+    /// Held as long as this process uses the file.
+    _lock: File,
     path: PathBuf,
     data: Mutex<Data>,
     unsynced: AtomicBool,
@@ -47,6 +49,7 @@ struct Data {
 impl FileStore {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
+        let lock = only_user(&path)?;
         let mut data = Data {
             file: None,
             lines: 0,
@@ -66,6 +69,7 @@ impl FileStore {
         }
         data.rewrite(&path)?;
         let inner = Arc::new(Inner {
+            _lock: lock,
             path,
             data: Mutex::new(data),
             unsynced: AtomicBool::new(false),
@@ -91,6 +95,34 @@ impl FileStore {
     pub fn players(&self) -> usize {
         self.inner.data.lock().profiles.len()
     }
+}
+/// Keeps a second server away from the file: both would overwrite each other's changes. Waits
+/// a moment for a predecessor that is just stopping.
+fn only_user(path: &Path) -> io::Result<File> {
+    if let Some(folder) = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+    {
+        fs::create_dir_all(folder)?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)?;
+    for _ in 0..50 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(100)),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "another server is using the state file",
+    ))
 }
 impl Drop for FileStore {
     fn drop(&mut self) {
@@ -132,6 +164,11 @@ impl Inner {
         data.apply(changes.clone());
         data.lines += 1;
         self.unsynced.store(true, Ordering::Release);
+        if !changes.deleted.is_empty() {
+            // Their old lines have to go now, not some day. Tried again if it fails.
+            data.damaged = true;
+            data.rewrite(&self.path)?;
+        }
         if data.lines > HISTORY_LINES + 4 * (data.profiles.len() + data.matches.len()) {
             // The step is already stored; a failed clean-up is retried on the next one.
             if let Err(error) = data.rewrite(&self.path) {
@@ -144,6 +181,16 @@ impl Inner {
 impl Data {
     fn apply(&mut self, changes: Changes) {
         self.profiles.extend(changes.profiles);
+        if !changes.deleted.is_empty() {
+            for player in &changes.deleted {
+                self.profiles.remove(player);
+            }
+            for profile in self.profiles.values_mut() {
+                profile
+                    .blocked
+                    .retain(|other| !changes.deleted.contains(other));
+            }
+        }
         self.matches
             .extend(changes.opened.into_iter().map(|record| (record.id, record)));
         for id in changes.closed {

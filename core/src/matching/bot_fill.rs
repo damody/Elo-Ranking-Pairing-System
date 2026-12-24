@@ -147,6 +147,7 @@ fn gather<'a>(
 fn split(group: &[&PartyTicket]) -> Option<u16> {
     let people: usize = group.iter().map(|t| t.members.len()).sum();
     let total: i64 = group.iter().map(|t| weight(t)).sum();
+    let apart = rivals(group);
     (1u16..1 << group.len())
         .step_by(2)
         .filter_map(|chosen| {
@@ -159,7 +160,7 @@ fn split(group: &[&PartyTicket]) -> Option<u16> {
             };
             let first: usize = side().map(|t| t.members.len()).sum();
             let second = people - first;
-            if first > TEAM || second > TEAM {
+            if first > TEAM || second > TEAM || apart.iter().any(|pair| together(chosen, *pair)) {
                 return None;
             }
             // Compare average ratings, scaled to integers; an empty side counts as equal.
@@ -173,6 +174,22 @@ fn split(group: &[&PartyTicket]) -> Option<u16> {
         })
         .min()
         .map(|(_, _, chosen)| chosen)
+}
+/// Pairs of parties that must not share a team, as membership bits.
+pub(super) fn rivals(group: &[&PartyTicket]) -> Vec<u16> {
+    let mut pairs = Vec::new();
+    for (at, one) in group.iter().enumerate() {
+        for (offset, other) in group[at + 1..].iter().enumerate() {
+            if one.avoids(other) {
+                pairs.push(1 << at | 1 << (at + 1 + offset));
+            }
+        }
+    }
+    pairs
+}
+/// Whether a split puts both parties of a pair on the same side.
+pub(super) fn together(chosen: u16, pair: u16) -> bool {
+    chosen & pair == pair || chosen & pair == 0
 }
 fn weight(ticket: &PartyTicket) -> i64 {
     i64::from(ticket.effective_rating) * ticket.members.len() as i64

@@ -38,6 +38,7 @@ fn tickets(specs: &[Spec], mode: QueueMode) -> Vec<PartyTicket> {
                 mode,
                 search_delta,
                 wait_seconds,
+                blocked: Vec::new(),
             }
         })
         .collect()
@@ -183,8 +184,66 @@ fn generated_queues_exercise_both_outcomes() {
         "{matched} of 400 queues match"
     );
 }
+/// Lets parties keep each other off their team; pairs index into the queue.
+fn block(tickets: &mut [PartyTicket], pairs: &[(usize, usize)]) {
+    for (one, other) in pairs {
+        let (one, other) = (one % tickets.len(), other % tickets.len());
+        if one != other {
+            let player = tickets[other].members[0];
+            tickets[one].blocked.push(player);
+        }
+    }
+}
+fn rivals_on_one_team(teams: &[Vec<PlayerId>], tickets: &[PartyTicket]) -> bool {
+    tickets.iter().any(|ticket| {
+        ticket.blocked.iter().any(|player| {
+            teams
+                .iter()
+                .any(|team| team.contains(&ticket.members[0]) && team.contains(player))
+        })
+    })
+}
+#[test]
+fn blocked_players_only_meet_as_opponents() {
+    let mut ten = tickets(&solos(10, |_| 1000), QueueMode::FiveVsFive);
+    let round =
+        |t: &[PartyTicket]| engine::round(t, QueueMode::FiveVsFive, MatchPolicy::default(), 99);
+    block(&mut ten, &[(0, 1), (0, 2), (3, 0)]);
+    let found = round(&ten);
+    assert_eq!(found.len(), 1);
+    assert!(!rivals_on_one_team(&found[0].teams, &ten));
+    // Three who all avoid each other cannot be spread over two teams.
+    let mut three = tickets(&solos(10, |_| 1000), QueueMode::FiveVsFive);
+    block(&mut three, &[(0, 1), (1, 2), (2, 0)]);
+    assert!(round(&three).is_empty());
+    // One more player is enough: one of the three waits.
+    let mut eleven = tickets(&solos(11, |_| 1000), QueueMode::FiveVsFive);
+    block(&mut eleven, &[(0, 1), (1, 2), (2, 0)]);
+    assert_eq!(round(&eleven).len(), 1);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1500))]
+    /// Blocked players never share a team, and no possible match is missed because of them.
+    #[test]
+    fn blocks_are_respected_and_miss_nothing(
+        specs in specs(1..=5, 120),
+        pairs in prop::collection::vec((0usize..12, 0usize..12), 0..8),
+    ) {
+        let mut tickets = tickets(&specs, QueueMode::FiveVsFive);
+        block(&mut tickets, &pairs);
+        let found = engine::round(&tickets, QueueMode::FiveVsFive, MatchPolicy::default(), 99);
+        check(&found, &tickets, QueueMode::FiveVsFive, MatchPolicy::default());
+        for game in &found {
+            prop_assert!(!rivals_on_one_team(&game.teams, &tickets));
+        }
+        let possible = !five_v_five::build(&tickets, 1_000_000).is_empty();
+        prop_assert_eq!(possible, !found.is_empty());
+        let policy = BotFillPolicy { enabled: true, ..Default::default() };
+        for game in bot_fill::fill(&tickets, &policy, 100, usize::MAX) {
+            prop_assert!(!rivals_on_one_team(&game.candidate.teams, &tickets));
+        }
+    }
     /// Whenever the exhaustive builder finds a match, the round finds one too, and all of
     /// the round's matches are legal and disjoint.
     #[test]

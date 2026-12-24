@@ -90,7 +90,8 @@ pub enum Outcome {
     Won(u32),
     Draw,
     /// Aborted: nobody's rating changes. The leavers given with it caused the end, for example
-    /// by not locking a hero, and lose credit; without leavers nothing happens to anybody.
+    /// by not locking a hero, and lose credit; the other parties go back to the queue with the time they had already
+    /// waited. Without leavers nothing happens to anybody.
     NoContest,
 }
 

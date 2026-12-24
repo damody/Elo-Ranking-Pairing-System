@@ -1,0 +1,199 @@
+//! The account service as the game's lobby sees it.
+use crate::{mail::Purpose, Accounts, Error, Login};
+use erps_proto::v1::{self as pb, account_service_server::AccountService};
+use std::sync::Arc;
+use tonic::{Request, Response, Status};
+use uuid::Uuid;
+
+/// Stable name of an error for the client, next to a text for developers.
+pub const REASON: &str = "erps-reason";
+pub const RETRY_AFTER: &str = "erps-retry-after-seconds";
+
+/// What the matchmaking side has to do when a login or an account ends.
+#[async_trait::async_trait]
+pub trait Players: Send + Sync + 'static {
+    /// Closes the player's connections; a running match goes on.
+    async fn end_sessions(&self, player: Uuid);
+    /// Deletes everything known about a player, or refuses while they are in a match. When it
+    /// returns, that is stored, and the player cannot connect before `admit`.
+    async fn forget(&self, player: Uuid) -> Result<(), Status>;
+    /// The deletion is over, successful or not.
+    async fn admit(&self, player: Uuid);
+}
+pub struct AccountGrpc {
+    accounts: Arc<Accounts>,
+    players: Arc<dyn Players>,
+}
+impl AccountGrpc {
+    pub fn new(accounts: Arc<Accounts>, players: Arc<dyn Players>) -> Self {
+        Self { accounts, players }
+    }
+}
+
+impl From<Error> for Status {
+    fn from(error: Error) -> Self {
+        let text = error.to_string();
+        let (mut status, reason) = match &error {
+            Error::Email => (Self::invalid_argument(text), "email"),
+            Error::WeakPassword(_) => (Self::invalid_argument(text), "weak-password"),
+            Error::WrongLogin => (Self::unauthenticated(text), "wrong-login"),
+            Error::WrongPassword => (Self::permission_denied(text), "wrong-password"),
+            Error::WrongCode => (Self::failed_precondition(text), "wrong-code"),
+            Error::LoginExpired => (Self::unauthenticated(text), "login-expired"),
+            Error::TooMany { .. } => (Self::resource_exhausted(text), "too-many"),
+            Error::Busy => (Self::resource_exhausted(text), "busy"),
+            Error::NoMail => (Self::unavailable(text), "no-mail"),
+            Error::Storage => (Self::unavailable(text), "unavailable"),
+        };
+        let reason = tonic::metadata::MetadataValue::from_static(reason);
+        status.metadata_mut().insert(REASON, reason);
+        if let Error::TooMany {
+            retry_after_seconds,
+        } = error
+        {
+            let seconds = tonic::metadata::MetadataValue::from(retry_after_seconds);
+            status.metadata_mut().insert(RETRY_AFTER, seconds);
+        }
+        status
+    }
+}
+fn check(api: Option<&pb::ApiVersion>) -> Result<(), Status> {
+    match api {
+        Some(api) if api.major == 1 => Ok(()),
+        _ => Err(Status::failed_precondition("unsupported API major version")),
+    }
+}
+/// Finishes work that must not stop halfway because the caller hung up.
+async fn finish<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::spawn(work)
+        .await
+        .map_err(|_| Status::internal("the request failed"))?
+}
+fn answer(login: Login) -> Response<pb::LoginResponse> {
+    Response::new(pb::LoginResponse {
+        player_id: login.player.to_string(),
+        login_token: login.token,
+        expires_at_ms: login.expires_ms as i64,
+    })
+}
+
+#[tonic::async_trait]
+impl AccountService for AccountGrpc {
+    async fn request_code(
+        &self,
+        request: Request<pb::CodeRequest>,
+    ) -> Result<Response<pb::CodeResponse>, Status> {
+        let source = request.remote_addr().map(|address| address.ip());
+        let request = request.into_inner();
+        check(request.api.as_ref())?;
+        let purpose = match pb::CodePurpose::try_from(request.purpose) {
+            Ok(pb::CodePurpose::Register) => Purpose::Register,
+            Ok(pb::CodePurpose::ResetPassword) => Purpose::ResetPassword,
+            _ => return Err(Status::invalid_argument("purpose is required")),
+        };
+        self.accounts
+            .request_code(&request.email, purpose, source)
+            .await?;
+        Ok(Response::new(pb::CodeResponse {
+            expires_in_seconds: (crate::CODE_LIFETIME_MS / 1000) as u32,
+        }))
+    }
+    async fn register(
+        &self,
+        request: Request<pb::NewPasswordRequest>,
+    ) -> Result<Response<pb::LoginResponse>, Status> {
+        let source = request.remote_addr().map(|address| address.ip());
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        let login = self
+            .accounts
+            .register(&r.email, &r.code, &r.password, source)
+            .await?;
+        Ok(answer(login))
+    }
+    async fn reset_password(
+        &self,
+        request: Request<pb::NewPasswordRequest>,
+    ) -> Result<Response<pb::LoginResponse>, Status> {
+        let source = request.remote_addr().map(|address| address.ip());
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        let (accounts, players) = (self.accounts.clone(), self.players.clone());
+        finish(async move {
+            let login = accounts
+                .reset_password(&r.email, &r.code, &r.password, source)
+                .await?;
+            players.end_sessions(login.player).await;
+            Ok(answer(login))
+        })
+        .await
+    }
+    async fn login(
+        &self,
+        request: Request<pb::LoginRequest>,
+    ) -> Result<Response<pb::LoginResponse>, Status> {
+        let source = request.remote_addr().map(|address| address.ip());
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        let login = self.accounts.login(&r.email, &r.password, source).await?;
+        Ok(answer(login))
+    }
+    async fn change_password(
+        &self,
+        request: Request<pb::ChangePasswordRequest>,
+    ) -> Result<Response<pb::LoginResponse>, Status> {
+        let source = request.remote_addr().map(|address| address.ip());
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        let (accounts, players) = (self.accounts.clone(), self.players.clone());
+        finish(async move {
+            let login = accounts
+                .change_password(&r.login_token, &r.old_password, &r.new_password, source)
+                .await?;
+            players.end_sessions(login.player).await;
+            Ok(answer(login))
+        })
+        .await
+    }
+    async fn logout(
+        &self,
+        request: Request<pb::LogoutRequest>,
+    ) -> Result<Response<pb::AccountResult>, Status> {
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        // A player has one matchmaking connection at a time, so there is no telling which
+        // device it belongs to: end it in any case, the others connect again.
+        let (accounts, players) = (self.accounts.clone(), self.players.clone());
+        finish(async move {
+            if let Some(player) = accounts.logout(&r.login_token, r.everywhere).await? {
+                players.end_sessions(player).await;
+            }
+            Ok(Response::new(pb::AccountResult {}))
+        })
+        .await
+    }
+    async fn delete_account(
+        &self,
+        request: Request<pb::DeleteAccountRequest>,
+    ) -> Result<Response<pb::AccountResult>, Status> {
+        let source = request.remote_addr().map(|address| address.ip());
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        let (accounts, players) = (self.accounts.clone(), self.players.clone());
+        finish(async move {
+            let player = accounts
+                .confirm_deletion(&r.login_token, &r.password, source)
+                .await?;
+            // First the ratings: if that is refused or fails, the player can still try again.
+            let deleted = match players.forget(player).await {
+                Ok(()) => accounts.delete(player).await.map_err(Status::from),
+                Err(status) => Err(status),
+            };
+            players.admit(player).await;
+            deleted.map(|()| Response::new(pb::AccountResult {}))
+        })
+        .await
+    }
+}

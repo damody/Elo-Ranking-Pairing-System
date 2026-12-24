@@ -739,6 +739,12 @@ async fn party_commands_reach_every_member() {
     assert_eq!(party.leader_id, leader.player_id().unwrap());
 
     let kicked = third.player_id().unwrap().to_owned();
+    leader.set_blocked(&kicked, true).await.unwrap();
+    assert_eq!(leader.blocked_players().await.unwrap(), [kicked.clone()]);
+    assert!(third.blocked_players().await.unwrap().is_empty());
+    assert!(leader.set_blocked("nonsense", true).await.is_err());
+    leader.set_blocked(&kicked, false).await.unwrap();
+    assert!(leader.blocked_players().await.unwrap().is_empty());
     let after = leader
         .kick_member(&id, renamed.revision, &kicked)
         .await

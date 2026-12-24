@@ -1,0 +1,640 @@
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const START: u64 = 2_000_000 * HOUR;
+const EMAIL: &str = "player@example.com";
+const GOOD: &str = "correct horse battery";
+const NEW: &str = "another fine sentence";
+
+#[derive(Default)]
+struct Letters(Mutex<Vec<(String, Mail)>>);
+impl Mailer for Letters {
+    fn send(&self, to: Email, mail: Mail) {
+        self.0.lock().unwrap().push((to.as_str().to_owned(), mail));
+    }
+}
+struct World {
+    folder: tempfile::TempDir,
+    clock: Arc<AtomicU64>,
+    letters: Arc<Letters>,
+    accounts: Accounts,
+    elsewhere: Option<tempfile::TempDir>,
+}
+impl World {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicU64::new(START));
+        let letters = Arc::new(Letters::default());
+        let accounts = Self::open(&folder, &clock, &letters).unwrap();
+        Self {
+            folder,
+            clock,
+            letters,
+            accounts,
+            elsewhere: None,
+        }
+    }
+    fn open(
+        folder: &tempfile::TempDir,
+        clock: &Arc<AtomicU64>,
+        letters: &Arc<Letters>,
+    ) -> anyhow::Result<Accounts> {
+        let now = clock.clone();
+        Accounts::with_clock(
+            &folder.path().join("accounts.jsonl"),
+            &folder.path().join("accounts.key"),
+            Some(letters.clone()),
+            100,
+            Box::new(move || now.load(Ordering::Relaxed)),
+        )
+    }
+    fn restart(&mut self) {
+        self.close();
+        self.accounts = Self::open(&self.folder, &self.clock, &self.letters).unwrap();
+    }
+    /// Lets go of the file like a server that stops; what remains is good for nothing.
+    fn close(&mut self) {
+        let other = tempfile::tempdir().unwrap();
+        self.accounts = Self::open(&other, &self.clock, &self.letters).unwrap();
+        self.elsewhere = Some(other);
+    }
+    fn file(&self) -> String {
+        std::fs::read_to_string(self.folder.path().join("accounts.jsonl")).unwrap()
+    }
+    fn wait(&self, time: u64) {
+        self.clock.fetch_add(time, Ordering::Relaxed);
+    }
+    /// The code in the last letter.
+    fn code(&self) -> String {
+        match self.letters.0.lock().unwrap().last() {
+            Some((_, Mail::RegisterCode(code) | Mail::ResetCode(code))) => code.clone(),
+            _ => panic!("no code was sent"),
+        }
+    }
+    async fn ask(&self, email: &str, purpose: Purpose) -> Result<(), Error> {
+        self.wait(MINUTE);
+        self.accounts.request_code(email, purpose, from(1)).await
+    }
+    async fn join(&self, email: &str) -> Login {
+        self.ask(email, Purpose::Register).await.unwrap();
+        let code = self.code();
+        let login = self.accounts.register(email, &code, GOOD, from(1)).await;
+        login.ok().unwrap()
+    }
+}
+fn from(number: u8) -> Option<IpAddr> {
+    Some(IpAddr::from([192, 0, 2, number]))
+}
+fn error<T>(result: Result<T, Error>) -> Error {
+    result.err().expect("this must be refused")
+}
+
+#[tokio::test]
+async fn sign_up_log_in_and_play_on_two_computers() {
+    let mut world = World::new();
+    let first = world.join(EMAIL).await;
+    assert_eq!(world.accounts.player(&first.token), Ok(first.player));
+    let second = world
+        .accounts
+        .login(" PLAYER@example.com", GOOD, from(2))
+        .await;
+    let second = second.ok().unwrap();
+    assert_eq!(second.player, first.player);
+    assert_ne!(second.token, first.token);
+    world.restart();
+    assert_eq!(world.accounts.player(&first.token), Ok(first.player));
+
+    world.accounts.logout(&first.token, false).await.unwrap();
+    assert_eq!(
+        error(world.accounts.player(&first.token)),
+        Error::LoginExpired
+    );
+    assert_eq!(world.accounts.player(&second.token), Ok(first.player));
+    assert_eq!(world.accounts.logout(&first.token, false).await, Ok(None));
+    world.accounts.logout(&second.token, true).await.unwrap();
+    assert!(world.accounts.player(&second.token).is_err());
+    world.restart();
+    assert!(world.accounts.player(&second.token).is_err());
+}
+#[tokio::test]
+async fn the_file_holds_no_address_password_code_or_token() {
+    let world = World::new();
+    let login = world.join(EMAIL).await;
+    let code = world.code();
+    let file = world.file();
+    for secret in [EMAIL, "player@", "example.com", GOOD, &code, &login.token] {
+        assert!(!file.contains(secret));
+    }
+    assert!(file.contains("$argon2id$"));
+    // The fingerprint needs the key: a plain hash of the address is not in there either.
+    assert!(!file.contains(&keys::fingerprint(EMAIL)));
+}
+#[tokio::test]
+async fn nobody_learns_who_has_an_account() {
+    let world = World::new();
+    world.join(EMAIL).await;
+    let letters = || world.letters.0.lock().unwrap().len();
+    let before = letters();
+    // Signing up again: the same answer, but the letter only tells its owner.
+    world.ask(EMAIL, Purpose::Register).await.unwrap();
+    assert!(matches!(
+        world.letters.0.lock().unwrap().last(),
+        Some((_, Mail::AlreadyRegistered))
+    ));
+    // A reset for a stranger: the same answer, no letter.
+    world
+        .ask("nobody@example.com", Purpose::ResetPassword)
+        .await
+        .unwrap();
+    assert_eq!(letters(), before + 1);
+    let wrong = world.accounts.login(EMAIL, NEW, from(1)).await;
+    let nobody = world
+        .accounts
+        .login("nobody@example.com", NEW, from(1))
+        .await;
+    assert_eq!(error(wrong), Error::WrongLogin);
+    assert_eq!(error(nobody), Error::WrongLogin);
+    let code = world
+        .accounts
+        .register(EMAIL, "12345678", NEW, from(1))
+        .await;
+    let other = world
+        .accounts
+        .reset_password("nobody@example.com", "12345678", NEW, from(1))
+        .await;
+    assert_eq!(error(code), Error::WrongCode);
+    assert_eq!(error(other), Error::WrongCode);
+}
+#[tokio::test]
+async fn codes_are_for_one_use_one_purpose_and_a_short_time() {
+    let world = World::new();
+    world.ask(EMAIL, Purpose::Register).await.unwrap();
+    let code = world.code();
+    let accounts = &world.accounts;
+    // Not for a reset, not for somebody else, and typed with a space it still works.
+    assert!(accounts
+        .reset_password(EMAIL, &code, GOOD, from(1))
+        .await
+        .is_err());
+    assert!(accounts
+        .register("x@example.com", &code, GOOD, from(1))
+        .await
+        .is_err());
+    let spaced = format!("{} {}", &code[..4], &code[4..]);
+    accounts
+        .register(EMAIL, &spaced, GOOD, from(1))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(
+        error(accounts.register(EMAIL, &code, GOOD, from(1)).await),
+        Error::WrongCode
+    );
+    // Too late.
+    world
+        .ask("late@example.com", Purpose::Register)
+        .await
+        .unwrap();
+    let code = world.code();
+    world.wait(CODE_LIFETIME_MS);
+    assert!(accounts
+        .register("late@example.com", &code, GOOD, from(1))
+        .await
+        .is_err());
+    // Five guesses from one place, then even the right one is refused there.
+    world
+        .ask("guess@example.com", Purpose::Register)
+        .await
+        .unwrap();
+    let code = world.code();
+    let wrong = if code == "00000000" {
+        "00000001"
+    } else {
+        "00000000"
+    };
+    for _ in 0..5 {
+        let guess = accounts
+            .register("guess@example.com", wrong, GOOD, from(1))
+            .await;
+        assert_eq!(error(guess), Error::WrongCode);
+    }
+    assert!(accounts
+        .register("guess@example.com", &code, GOOD, from(1))
+        .await
+        .is_err());
+}
+#[tokio::test]
+async fn guessing_passwords_stops_but_the_owner_still_gets_in() {
+    let world = World::new();
+    world.join(EMAIL).await;
+    let attacker = from(66);
+    for _ in 0..5 {
+        let guess = world
+            .accounts
+            .login(EMAIL, "wrong password", attacker)
+            .await;
+        assert_eq!(error(guess), Error::WrongLogin);
+    }
+    // Now even the right password is refused there, without telling anything new.
+    let Error::TooMany {
+        retry_after_seconds,
+    } = error(world.accounts.login(EMAIL, GOOD, attacker).await)
+    else {
+        panic!("a sixth guess in a quarter of an hour");
+    };
+    assert!((1..=900).contains(&retry_after_seconds));
+    world
+        .accounts
+        .login(EMAIL, GOOD, from(1))
+        .await
+        .ok()
+        .unwrap();
+    world.wait(retry_after_seconds * 1000);
+    world
+        .accounts
+        .login(EMAIL, GOOD, attacker)
+        .await
+        .ok()
+        .unwrap();
+    // One source trying many addresses.
+    for number in 0..30 {
+        let email = format!("p{number}@example.com");
+        assert_eq!(
+            error(world.accounts.login(&email, GOOD, from(77)).await),
+            Error::WrongLogin
+        );
+    }
+    let last = world
+        .accounts
+        .login("p31@example.com", GOOD, from(77))
+        .await;
+    assert!(matches!(error(last), Error::TooMany { .. }));
+    // Many correct logins are nobody's attack.
+    for _ in 0..60 {
+        world
+            .accounts
+            .login(EMAIL, GOOD, from(5))
+            .await
+            .ok()
+            .unwrap();
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn guesses_at_the_same_moment_count_one_by_one() {
+    let world = Arc::new(World::new());
+    world.join(EMAIL).await;
+    let guesses: Vec<_> = (0..40)
+        .map(|_| {
+            let world = world.clone();
+            tokio::spawn(async move {
+                error(world.accounts.login(EMAIL, "wrong password", from(9)).await)
+            })
+        })
+        .collect();
+    let mut checked = 0;
+    for guess in guesses {
+        checked += usize::from(guess.await.unwrap() == Error::WrongLogin);
+    }
+    assert_eq!(checked, 5);
+}
+#[tokio::test]
+async fn mail_cannot_be_used_to_flood_somebody() {
+    let world = World::new();
+    let ask = |email: &str, who| {
+        let (email, accounts) = (email.to_owned(), &world.accounts);
+        async move {
+            accounts
+                .request_code(&email, Purpose::Register, from(who))
+                .await
+        }
+    };
+    ask("a.b@gmail.com", 1).await.unwrap();
+    // Another source, and the same mailbox under another name.
+    for email in ["a.b@gmail.com", "ab+1@gmail.com"] {
+        assert!(matches!(error(ask(email, 2).await), Error::TooMany { .. }));
+    }
+    let mut sent = 1;
+    for who in 1..60 {
+        world.wait(MINUTE);
+        sent += usize::from(ask("a.b@gmail.com", who).await.is_ok());
+    }
+    assert_eq!(sent, 10, "on one day");
+    world.wait(DAY);
+    ask("a.b@gmail.com", 8).await.unwrap();
+    // One source, many addresses.
+    let mut sent = 0;
+    for number in 0..40 {
+        sent += usize::from(ask(&format!("n{number}@example.com"), 9).await.is_ok());
+    }
+    assert_eq!(sent, 20);
+    // Everybody together, whatever the number of sources.
+    let mut sent = 0;
+    for number in 0..200 {
+        let who = 10 + (number % 100) as u8;
+        sent += usize::from(ask(&format!("m{number}@example.com"), who).await.is_ok());
+    }
+    assert_eq!(sent, 100 - 21);
+    // Password resets have their own allowance, and unknown addresses do not use it up.
+    let reset = |email: String, who| {
+        let accounts = &world.accounts;
+        async move {
+            accounts
+                .request_code(&email, Purpose::ResetPassword, from(who))
+                .await
+        }
+    };
+    for number in 0..150 {
+        let who = 100 + (number % 100) as u8;
+        reset(format!("m{number}@example.com"), who).await.unwrap();
+    }
+}
+#[tokio::test]
+async fn strangers_cannot_lock_the_owner_out() {
+    let world = World::new();
+    world.join(EMAIL).await;
+    let accounts = &world.accounts;
+    accounts.login(EMAIL, GOOD, from(1)).await.ok().unwrap();
+    // From many places at once.
+    for who in 100..120 {
+        for _ in 0..5 {
+            assert!(accounts
+                .login(EMAIL, "wrong password", from(who))
+                .await
+                .is_err());
+        }
+    }
+    let elsewhere = accounts.login(EMAIL, GOOD, from(2)).await;
+    assert!(matches!(error(elsewhere), Error::TooMany { .. }));
+    accounts.login(EMAIL, GOOD, from(1)).await.ok().unwrap();
+    // They cannot spoil the owner's code by guessing or by asking again.
+    world.ask(EMAIL, Purpose::ResetPassword).await.unwrap();
+    let code = world.code();
+    for who in 100..110 {
+        for _ in 0..6 {
+            let guess = accounts
+                .reset_password(EMAIL, "00000000", GOOD, from(who))
+                .await;
+            assert!(guess.is_err());
+        }
+    }
+    world.wait(MINUTE);
+    let again = accounts
+        .request_code(EMAIL, Purpose::ResetPassword, from(100))
+        .await;
+    again.unwrap();
+    assert_eq!(world.code(), code);
+    accounts
+        .reset_password(EMAIL, &code, NEW, from(3))
+        .await
+        .ok()
+        .unwrap();
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_server_punishes_nobody() {
+    let world = Arc::new(World::new());
+    world.join(EMAIL).await;
+    world
+        .ask("new@example.com", Purpose::Register)
+        .await
+        .unwrap();
+    let code = world.code();
+    let mut places = Vec::new();
+    while let Ok(place) = world.accounts.hasher.place() {
+        places.push(place);
+    }
+    for _ in 0..10 {
+        let login = world.accounts.login(EMAIL, GOOD, from(1)).await;
+        assert_eq!(error(login), Error::Busy);
+        let join = world
+            .accounts
+            .register("new@example.com", &code, GOOD, from(2))
+            .await;
+        assert_eq!(error(join), Error::Busy);
+    }
+    drop(places);
+    world
+        .accounts
+        .login(EMAIL, GOOD, from(1))
+        .await
+        .ok()
+        .unwrap();
+    let join = world
+        .accounts
+        .register("new@example.com", &code, GOOD, from(2))
+        .await;
+    join.ok().unwrap();
+}
+#[tokio::test]
+async fn right_passwords_cannot_keep_the_server_busy_either() {
+    let world = World::new();
+    let login = world.join(EMAIL).await;
+    let mut checked = 0;
+    for _ in 0..30 {
+        let confirmed = world
+            .accounts
+            .confirm_deletion(&login.token, GOOD, from(1))
+            .await;
+        checked += usize::from(confirmed.is_ok());
+    }
+    assert_eq!(checked, 10);
+}
+#[test]
+fn a_second_server_stays_away_from_the_file() {
+    let world = World::new();
+    let second = World::open(&world.folder, &world.clock, &world.letters);
+    assert!(second.err().unwrap().to_string().contains("another server"));
+}
+#[tokio::test]
+async fn a_new_password_ends_every_other_login() {
+    let world = World::new();
+    let accounts = &world.accounts;
+    let first = world.join(EMAIL).await;
+    let second = accounts.login(EMAIL, GOOD, from(1)).await.ok().unwrap();
+    assert_eq!(
+        error(
+            accounts
+                .change_password(&second.token, NEW, NEW, from(1))
+                .await
+        ),
+        Error::WrongPassword
+    );
+    assert!(matches!(
+        error(
+            accounts
+                .change_password(&second.token, GOOD, "short", from(1))
+                .await
+        ),
+        Error::WeakPassword(_)
+    ));
+    assert!(matches!(
+        error(
+            accounts
+                .change_password(&second.token, GOOD, "Player@Example.com", from(1))
+                .await
+        ),
+        Error::WeakPassword(_)
+    ));
+    let third = accounts
+        .change_password(&second.token, GOOD, NEW, from(1))
+        .await
+        .ok()
+        .unwrap();
+    assert!(accounts.player(&first.token).is_err() && accounts.player(&second.token).is_err());
+    assert_eq!(accounts.player(&third.token), Ok(first.player));
+    assert!(accounts.login(EMAIL, GOOD, from(1)).await.is_err());
+
+    world.ask(EMAIL, Purpose::ResetPassword).await.unwrap();
+    let code = world.code();
+    let fourth = accounts
+        .reset_password(EMAIL, &code, GOOD, from(1))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(fourth.player, first.player, "still the same player");
+    assert!(accounts.player(&third.token).is_err());
+    accounts.login(EMAIL, GOOD, from(1)).await.ok().unwrap();
+    // Whoever holds a stolen token cannot guess the password with it either.
+    // One wrong guess above counts as well.
+    for _ in 0..4 {
+        let guess = accounts.confirm_deletion(&fourth.token, NEW, from(1)).await;
+        assert_eq!(error(guess), Error::WrongPassword);
+    }
+    let last = accounts
+        .confirm_deletion(&fourth.token, GOOD, from(1))
+        .await;
+    assert!(matches!(error(last), Error::TooMany { .. }));
+}
+#[tokio::test]
+async fn logins_end_by_themselves() {
+    let mut world = World::new();
+    let login = world.join(EMAIL).await;
+    // Used every 20 days it lives for 180.
+    for _ in 0..8 {
+        world.wait(20 * DAY);
+        assert!(world.accounts.player(&login.token).is_ok());
+        world.restart();
+    }
+    world.wait(20 * DAY);
+    assert!(world.accounts.player(&login.token).is_err());
+    let login = world
+        .accounts
+        .login(EMAIL, GOOD, from(1))
+        .await
+        .ok()
+        .unwrap();
+    world.wait(LOGIN_IDLE_MS);
+    assert!(world.accounts.player(&login.token).is_err());
+    // An old device makes room.
+    let mut tokens = Vec::new();
+    for _ in 0..=LOGINS_PER_ACCOUNT {
+        world.wait(1);
+        tokens.push(
+            world
+                .accounts
+                .login(EMAIL, GOOD, from(1))
+                .await
+                .ok()
+                .unwrap()
+                .token,
+        );
+    }
+    assert!(world.accounts.player(&tokens[0]).is_err());
+    assert!(tokens[1..]
+        .iter()
+        .all(|token| world.accounts.player(token).is_ok()));
+}
+#[tokio::test]
+async fn a_deleted_account_leaves_nothing_behind() {
+    let mut world = World::new();
+    let login = world.join(EMAIL).await;
+    let other = world.join("other@example.com").await;
+    let player = world
+        .accounts
+        .confirm_deletion(&login.token, GOOD, from(1))
+        .await
+        .unwrap();
+    world.accounts.delete(player).await.unwrap();
+    let file = world.file();
+    assert!(!file.contains(&player.to_string()));
+    assert_eq!(
+        file.lines().count(),
+        2,
+        "the key check and the other account"
+    );
+    world.restart();
+    assert!(world.accounts.player(&login.token).is_err());
+    assert_eq!(world.accounts.player(&other.token), Ok(other.player));
+    // The address is free again, for a new player without the old history.
+    let again = world.join(EMAIL).await;
+    assert_ne!(again.player, player);
+}
+#[tokio::test]
+async fn the_file_survives_crashes_but_not_a_wrong_key() {
+    let mut world = World::new();
+    let login = world.join(EMAIL).await;
+    let path = world.folder.path().join("accounts.jsonl");
+    let key = world.folder.path().join("accounts.key");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend(b"{\"put\":{\"player\":\"half a li");
+    std::fs::write(&path, &bytes).unwrap();
+    world.restart();
+    assert!(world.accounts.player(&login.token).is_ok());
+
+    world.close();
+    let open = || World::open(&world.folder, &world.clock, &world.letters);
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, [b"nonsense\n", &good[..]].concat()).unwrap();
+    let message = open().err().unwrap().to_string();
+    assert!(message.contains("line 1") && !message.contains("nonsense"));
+    std::fs::write(&path, &good).unwrap();
+    let saved = std::fs::read(&key).unwrap();
+    std::fs::write(&key, "0".repeat(64)).unwrap();
+    assert!(open().is_err(), "another key");
+    std::fs::remove_file(&key).unwrap();
+    assert!(open().is_err(), "a lost key must not be replaced silently");
+    assert!(!key.exists());
+    std::fs::write(&key, saved).unwrap();
+    assert!(open().unwrap().player(&login.token).is_ok());
+}
+#[tokio::test]
+async fn without_mail_people_can_still_log_in() {
+    let mut world = World::new();
+    world.join(EMAIL).await;
+    let clock = world.clock.clone();
+    world.close();
+    world.accounts = Accounts::with_clock(
+        &world.folder.path().join("accounts.jsonl"),
+        &world.folder.path().join("accounts.key"),
+        None,
+        100,
+        Box::new(move || clock.load(Ordering::Relaxed)),
+    )
+    .unwrap();
+    assert_eq!(
+        error(
+            world
+                .accounts
+                .request_code(EMAIL, Purpose::ResetPassword, None)
+                .await
+        ),
+        Error::NoMail
+    );
+    assert!(world.accounts.login(EMAIL, GOOD, None).await.is_ok());
+}
+#[test]
+fn error_texts_and_names_reach_the_client() {
+    let status = tonic::Status::from(Error::TooMany {
+        retry_after_seconds: 42,
+    });
+    assert_eq!(status.metadata().get(grpc::REASON).unwrap(), "too-many");
+    assert_eq!(status.metadata().get(grpc::RETRY_AFTER).unwrap(), "42");
+}
+#[test]
+fn requests_print_without_their_content() {
+    let request = erps_proto::v1::LoginRequest {
+        api: None,
+        email: EMAIL.into(),
+        password: GOOD.into(),
+    };
+    assert_eq!(format!("{request:?}"), "LoginRequest { .. }");
+}

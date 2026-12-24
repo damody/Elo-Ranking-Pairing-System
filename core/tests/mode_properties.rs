@@ -24,6 +24,7 @@ fn ticket(size: usize, rating: i32, at: u64, mode: QueueMode) -> PartyTicket {
         mode,
         search_delta: 600,
         wait_seconds: 0,
+        blocked: Vec::new(),
     }
 }
 #[test]

@@ -38,6 +38,10 @@ pub struct Scenario {
     pub refusal: f64,
     /// True strength of every bot; `None` lets them play exactly as the matchmaker assumes.
     pub bot_skill: Option<f64>,
+    /// How many others every player keeps off their team.
+    pub blocked_players: usize,
+    /// Share of the players those are picked from: small when a few are blocked by many.
+    pub blocked_from: f64,
     pub config: ErpsConfig,
 }
 impl Default for Scenario {
@@ -55,6 +59,8 @@ impl Default for Scenario {
             break_minutes: 3.0,
             refusal: 0.01,
             bot_skill: None,
+            blocked_players: 0,
+            blocked_from: 1.0,
             config: ErpsConfig::default(),
         }
     }
@@ -112,6 +118,7 @@ struct Player {
     skill: f64,
     rating: i32,
     games: u32,
+    blocked: Vec<PlayerId>,
 }
 struct Waiting {
     group: usize,
@@ -144,10 +151,25 @@ pub fn run(scenario: &Scenario) -> Quality {
                 skill,
                 rating,
                 games: if scenario.fresh_ratings { 0 } else { 50 },
+                blocked: Vec::new(),
             }
         })
         .collect();
     let groups = premades(scenario, &players, &mut rng);
+    if scenario.blocked_players > 0 {
+        let few = (players.len() as f64 * scenario.blocked_from).ceil() as u64;
+        for index in 0..players.len() {
+            let mut blocked = std::collections::BTreeSet::new();
+            for _ in 0..scenario.blocked_players * 4 {
+                let other = (rng.next() % few.max(1)) as usize;
+                if other != index && blocked.len() < scenario.blocked_players {
+                    blocked.insert(other);
+                }
+            }
+            let id = |other| PlayerId::from_uuid(uuid::Uuid::from_u128(other as u128 + 1));
+            players[index].blocked = blocked.into_iter().map(id).collect();
+        }
+    }
     let warmup = (scenario.warmup_hours * 3600.0) as u64;
     let end = (scenario.hours * 3600.0) as u64;
     let mut agenda = BinaryHeap::new();
@@ -404,6 +426,10 @@ fn ticket(
             wait_seconds,
         ),
         wait_seconds,
+        blocked: members
+            .iter()
+            .flat_map(|p| players[*p].blocked.iter().copied())
+            .collect(),
     })
 }
 /// True chance of the first team.

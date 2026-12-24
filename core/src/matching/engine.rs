@@ -7,6 +7,7 @@
 //! can always be swapped for a nearer unused one of the same size. That keeps the cost per
 //! ticket independent of the queue length and never misses a legal same-shape match.
 use super::{
+    bot_fill::{rivals, together},
     five_v_five, five_v_five_party_bonus, free_for_all, Candidate, MatchPolicy, PartyTicket,
 };
 use crate::components::QueueMode;
@@ -25,6 +26,8 @@ const TEAM_SHAPES: [Sizes; 7] = [
 ];
 /// Pairings tried for one anchor when the two teams have different party sizes.
 const UNEVEN_BUDGET: usize = 4096;
+/// Parties left out one after another when blocked players rule out every split.
+const RIVAL_BUDGET: usize = 64;
 /// Extra neighbours per size and side to consider for such pairings.
 const UNEVEN_EXTRA: usize = 8;
 
@@ -87,11 +90,14 @@ impl SizeClass {
         anchor: usize,
         width: i32,
         need: usize,
+        left_out: &[usize],
         out: &mut Vec<usize>,
     ) {
         let rating = tickets[anchor].effective_rating;
         let start = self.items.partition_point(|(value, _)| *value < rating);
-        let usable = |index: usize| index != anchor && tickets[index].search_delta >= width;
+        let usable = |index: usize| {
+            index != anchor && tickets[index].search_delta >= width && !left_out.contains(&index)
+        };
         let mut found = 0;
         let mut at = find(&mut self.after, start);
         while found < need && at < self.items.len() {
@@ -133,6 +139,8 @@ struct Round<'a> {
     positions: Vec<usize>,
     taken: Vec<bool>,
     widths: Vec<i32>,
+    /// Whether anybody keeps anybody off their team.
+    blocks: bool,
 }
 
 /// Up to `limit` disjoint matches among `tickets`, which all queue for the same mode and
@@ -213,6 +221,9 @@ impl<'a> Round<'a> {
             classes,
             positions,
             taken: vec![false; tickets.len()],
+            blocks: usable
+                .iter()
+                .any(|index| !tickets[*index].blocked.is_empty()),
             widths,
         }
     }
@@ -232,8 +243,9 @@ impl<'a> Round<'a> {
         let accepted = self.tickets[anchor].search_delta;
         let levels = self.widths.partition_point(|width| *width <= accepted);
         for level in 0..levels {
-            let pool = self.pool(anchor, self.widths[level], 0);
-            if let Some(found) = self.even(anchor, &pool) {
+            let mut budget = RIVAL_BUDGET;
+            let width = self.widths[level];
+            if let Some(found) = self.even_apart(anchor, width, &mut Vec::new(), &mut budget) {
                 return Some(found);
             }
         }
@@ -242,7 +254,7 @@ impl<'a> Round<'a> {
             let mut budget = UNEVEN_BUDGET;
             for level in 0..levels {
                 let width = self.widths[level];
-                let pool = self.pool(anchor, width, UNEVEN_EXTRA);
+                let pool = self.pool(anchor, width, UNEVEN_EXTRA, &[]);
                 if let Some(found) = self.uneven(anchor, &pool, width, &mut budget) {
                     return Some(found);
                 }
@@ -250,13 +262,67 @@ impl<'a> Round<'a> {
         }
         None
     }
+    /// [`Self::even`], leaving out parties while blocked players rule out every split of what
+    /// it found. A legal match has to do without one of the parties at odds in that group.
+    fn even_apart(
+        &mut self,
+        anchor: usize,
+        width: i32,
+        left_out: &mut Vec<usize>,
+        budget: &mut usize,
+    ) -> Option<(Vec<usize>, Candidate)> {
+        let pool = self.pool(anchor, width, 0, left_out);
+        let group = match self.even(anchor, &pool) {
+            Even::Found(group, candidate) => return Some((group, candidate)),
+            Even::Rivals(group) => group,
+            Even::Nothing => return None,
+        };
+        let mut at_odds: Vec<(usize, usize)> = group
+            .iter()
+            .filter(|index| **index != anchor)
+            .map(|one| {
+                let rivals = |other: &&usize| self.tickets[*one].avoids(&self.tickets[**other]);
+                (group.iter().filter(rivals).count(), *one)
+            })
+            .filter(|(rivals, _)| *rivals > 0)
+            .collect();
+        // Whoever is at odds with most of the others goes first.
+        at_odds.sort_by_key(|(rivals, index)| {
+            let ticket = &self.tickets[*index];
+            (
+                std::cmp::Reverse(*rivals),
+                std::cmp::Reverse(ticket.enqueued_at),
+                ticket.id,
+            )
+        });
+        for (_, index) in at_odds {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            left_out.push(index);
+            let found = self.even_apart(anchor, width, left_out, budget);
+            left_out.pop();
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
     /// The anchor and its nearest usable neighbours at this width, by rating.
-    fn pool(&mut self, anchor: usize, width: i32, extra: usize) -> Vec<usize> {
+    fn pool(&mut self, anchor: usize, width: i32, extra: usize, left_out: &[usize]) -> Vec<usize> {
         let mut pool = vec![anchor];
         for size in 0..5 {
             let need = self.needs[size];
             if need > 0 {
-                self.classes[size].nearest(self.tickets, anchor, width, need + extra, &mut pool);
+                self.classes[size].nearest(
+                    self.tickets,
+                    anchor,
+                    width,
+                    need + extra,
+                    left_out,
+                    &mut pool,
+                );
             }
         }
         pool.sort_unstable_by_key(|index| {
@@ -267,9 +333,12 @@ impl<'a> Round<'a> {
     }
     /// Narrowest window of `pool` around the anchor holding a match whose teams have equal
     /// party sizes. The pool already respects the width in question.
-    fn even(&self, anchor: usize, pool: &[usize]) -> Option<(Vec<usize>, Candidate)> {
-        let middle = pool.iter().position(|index| *index == anchor)?;
-        let width = i64::from(pool.iter().map(|i| self.tickets[*i].search_delta).min()?);
+    fn even(&self, anchor: usize, pool: &[usize]) -> Even {
+        let Some(middle) = pool.iter().position(|index| *index == anchor) else {
+            return Even::Nothing;
+        };
+        let widths = pool.iter().map(|i| self.tickets[*i].search_delta);
+        let width = i64::from(widths.min().unwrap_or(0));
         let anchor_size = self.size(anchor);
         let fits = |shape: &Sizes, counts: &Sizes| {
             shape[anchor_size] > 0 && shape.iter().zip(counts).all(|(need, have)| need <= have)
@@ -295,21 +364,35 @@ impl<'a> Round<'a> {
                 }
             }
         }
-        let (_, low, high) = best?;
+        let Some((_, low, high)) = best else {
+            return Even::Nothing;
+        };
         let window = &pool[low..=high];
         let mut counts = [0u8; 5];
         for index in window {
             counts[self.size(*index)] += 1;
         }
-        self.shapes
-            .iter()
-            .filter(|shape| fits(shape, &counts))
-            .filter_map(|shape| {
-                let group = self.oldest(anchor, window, shape);
-                let candidate = self.candidate(&group, shape)?;
-                Some((group, candidate))
-            })
-            .min_by_key(|(_, candidate)| candidate.quality_key)
+        let mut found: Option<(Vec<usize>, Candidate)> = None;
+        let mut failed = Vec::new();
+        for shape in self.shapes.iter().filter(|shape| fits(shape, &counts)) {
+            let group = self.oldest(anchor, window, shape);
+            match self.candidate(&group, shape) {
+                Some(candidate)
+                    if found
+                        .as_ref()
+                        .is_none_or(|(_, best)| candidate.quality_key < best.quality_key) =>
+                {
+                    found = Some((group, candidate));
+                }
+                Some(_) => {}
+                None => failed = group,
+            }
+        }
+        match found {
+            Some((group, candidate)) => Even::Found(group, candidate),
+            None if self.blocks => Even::Rivals(failed),
+            None => Even::Nothing,
+        }
     }
     /// `shape` filled from `window` with the anchor and otherwise the longest waiting.
     fn oldest(&self, anchor: usize, window: &[usize], shape: &Sizes) -> Vec<usize> {
@@ -341,22 +424,30 @@ impl<'a> Round<'a> {
             }
             QueueMode::FreeForAll => free_for_all::candidate(group, self.tickets),
             QueueMode::FiveVsFive => {
-                let (a, b) = self.fairest_split(group, &shape.map(|n| n / 2));
+                let (a, b) = self.fairest_split(group, &shape.map(|n| n / 2))?;
                 five_v_five::candidate(&a, &b, self.tickets, &self.policy)
             }
         }
     }
     /// Splits a group into two teams of the given party sizes with the closest totals.
     /// At most 126 splits exist (ten solo players).
-    fn fairest_split(&self, group: &[usize], team: &Sizes) -> (Vec<usize>, Vec<usize>) {
+    fn fairest_split(&self, group: &[usize], team: &Sizes) -> Option<(Vec<usize>, Vec<usize>)> {
         let weight = |i: usize| self.rating(i) * self.tickets[i].members.len() as i64;
         let total: i64 = group.iter().map(|i| weight(*i)).sum();
         let weights: Vec<(usize, i64)> =
             group.iter().map(|i| (self.size(*i), weight(*i))).collect();
+        let apart = if self.blocks {
+            let parties: Vec<_> = group.iter().map(|index| &self.tickets[*index]).collect();
+            rivals(&parties)
+        } else {
+            Vec::new()
+        };
         let mut best = (i64::MAX, 0u16);
         // The first ticket always goes to the first team; swapping teams changes nothing.
         'subsets: for chosen in (1u16..1 << group.len()).step_by(2) {
-            if chosen.count_ones() as usize * 2 != group.len() {
+            if chosen.count_ones() as usize * 2 != group.len()
+                || apart.iter().any(|pair| together(chosen, *pair))
+            {
                 continue;
             }
             let mut left = *team;
@@ -372,6 +463,9 @@ impl<'a> Round<'a> {
             }
             best = best.min(((2 * sum - total).abs(), chosen));
         }
+        if best.1 == 0 {
+            return None;
+        }
         let mut teams = (Vec::new(), Vec::new());
         for (bit, index) in group.iter().enumerate() {
             if best.1 >> bit & 1 == 1 {
@@ -380,7 +474,7 @@ impl<'a> Round<'a> {
                 teams.1.push(*index);
             }
         }
-        teams
+        Some(teams)
     }
     /// The most balanced match around the anchor whose teams differ in party sizes.
     fn uneven(
@@ -447,6 +541,13 @@ impl<'a> Round<'a> {
         let candidate = five_v_five::candidate(&a, &b, self.tickets, &self.policy)?;
         Some((a.into_iter().chain(b).collect(), candidate))
     }
+}
+
+enum Even {
+    Found(Vec<usize>, Candidate),
+    /// Enough people, but blocked players rule out every split of this group.
+    Rivals(Vec<usize>),
+    Nothing,
 }
 
 struct Uneven<'r, 'a> {
@@ -530,6 +631,14 @@ impl Uneven<'_, '_> {
     }
     fn score(&mut self) {
         let tickets = self.round.tickets;
+        if self.round.blocks
+            && self.teams.iter().any(|team| {
+                let parties: Vec<_> = team.iter().map(|index| &tickets[*index]).collect();
+                !rivals(&parties).is_empty()
+            })
+        {
+            return;
+        }
         let raw = |team: &[usize]| -> i64 {
             team.iter()
                 .flat_map(|index| &tickets[*index].ratings)
