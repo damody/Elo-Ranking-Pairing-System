@@ -21,6 +21,8 @@ struct ProcessMemorySampler {
     system: sysinfo::System,
     pid: sysinfo::Pid,
     peak_bytes: u64,
+    /// Asking Windows takes 0.1 s or more on a busy machine; it is not part of the result.
+    spent: std::time::Duration,
 }
 
 impl ProcessMemorySampler {
@@ -30,12 +32,14 @@ impl ProcessMemorySampler {
             system: sysinfo::System::new(),
             pid,
             peak_bytes: 0,
+            spent: std::time::Duration::ZERO,
         };
         sampler.sample()?;
         Ok(sampler)
     }
 
     fn sample(&mut self) -> Result<(), String> {
+        let started = Instant::now();
         self.system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&[self.pid]),
             true,
@@ -47,6 +51,7 @@ impl ProcessMemorySampler {
             .ok_or("current process missing from OS process table")?
             .memory();
         self.peak_bytes = self.peak_bytes.max(bytes);
+        self.spent += started.elapsed();
         Ok(())
     }
 }
@@ -627,7 +632,7 @@ pub fn run(config: ScenarioConfig) -> Result<LoadReport, String> {
             diagnostics.push(format!("{mode:?}: incomplete trailing roster"));
         }
     }
-    let elapsed = started.elapsed();
+    let elapsed = started.elapsed().saturating_sub(memory_sampler.spent);
     let unmatched = config.players.saturating_sub(seen.len());
     if unmatched != 0 {
         failures += 1;
