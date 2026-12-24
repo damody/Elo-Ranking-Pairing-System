@@ -73,8 +73,8 @@ async fn play(host: Host, launch: Launch) {
         return;
     }
     println!("{id}: players may come in");
-    // GAME: selection, then the match itself. Report NoContest if somebody never shows up in
-    // the selection, or if the match process dies.
+    // GAME: selection, then the match itself. Report NoContest with the players who never
+    // locked a hero as leavers, or with nobody if the match process dies.
     tokio::time::sleep(Duration::from_secs(5)).await;
     match host.report(id, Outcome::Won(0), []).await {
         Ok(()) => println!("{id}: result delivered"),

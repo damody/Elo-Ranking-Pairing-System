@@ -89,7 +89,8 @@ pub enum Outcome {
     /// Index of the winning team.
     Won(u32),
     Draw,
-    /// Aborted: nobody's rating or credit changes.
+    /// Aborted: nobody's rating changes. The leavers given with it caused the end, for example
+    /// by not locking a hero, and lose credit; without leavers nothing happens to anybody.
     NoContest,
 }
 

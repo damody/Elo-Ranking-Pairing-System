@@ -52,8 +52,8 @@ pub(super) enum Outcome {
         winner: Option<usize>,
         leavers: BTreeSet<PlayerId>,
     },
-    /// Nobody gains or loses anything.
-    NoContest,
+    /// No rating changes; only those who caused it, if anybody, lose credit.
+    NoContest { leavers: BTreeSet<PlayerId> },
 }
 
 pub(super) struct AuthorityState {
@@ -1767,7 +1767,7 @@ impl AuthorityState {
                 winner: None,
                 leavers,
             },
-            Ok(pb::MatchOutcome::NoContest) => Outcome::NoContest,
+            Ok(pb::MatchOutcome::NoContest) => Outcome::NoContest { leavers },
             _ => return Err(Status::invalid_argument("match outcome is required")),
         };
         self.settle(match_id, outcome);
@@ -1811,7 +1811,12 @@ impl AuthorityState {
             self.lost_matches.remove(&match_id);
             return;
         };
-        self.settle(match_id, Outcome::NoContest);
+        self.settle(
+            match_id,
+            Outcome::NoContest {
+                leavers: BTreeSet::new(),
+            },
+        );
         self.tell_cancelled(server_id, match_id);
     }
     /// Applies a result and frees the players and the server. The only way a match ends.
@@ -1823,10 +1828,15 @@ impl AuthorityState {
             return;
         };
         let leavers = match &outcome {
-            Outcome::Teams { leavers, .. } => leavers.clone(),
-            _ => BTreeSet::new(),
+            Outcome::Teams { leavers, .. } | Outcome::NoContest { leavers } => leavers.clone(),
+            Outcome::Ranks(_) => BTreeSet::new(),
         };
-        if !matches!(outcome, Outcome::NoContest) {
+        if matches!(outcome, Outcome::NoContest { .. }) {
+            for player in &leavers {
+                self.penalize(*player, CreditCause::Left);
+                self.save_profile(*player);
+            }
+        } else {
             let rated = self.update_ratings(&proposal, &outcome);
             for player in proposal.responses.keys() {
                 if rated {
@@ -1905,7 +1915,7 @@ impl AuthorityState {
                 (winner, &no_leavers)
             }
             Outcome::Teams { winner, leavers } => (*winner, leavers),
-            Outcome::NoContest => return false,
+            Outcome::NoContest { .. } => return false,
         };
         let basis = match mode {
             QueueMode::FiveVsFive => self.config.five_v_five_rating_basis,

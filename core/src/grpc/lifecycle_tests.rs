@@ -611,9 +611,15 @@ fn results_with_wins_draws_leavers_and_no_contest() {
     use pb::MatchOutcome::*;
     assert_eq!(play(TeamWon, 1, &[]).0, [vec![980; 5], vec![1020; 5]]);
     assert_eq!(play(Draw, 0, &[]).0, [vec![1000; 5], vec![1000; 5]]);
-    let (ratings, game) = play(NoContest, 0, &[0]);
+    let (ratings, game) = play(NoContest, 0, &[]);
     assert_eq!(ratings, [vec![1000; 5], vec![1000; 5]]);
     assert!(game.state.credit.values().all(|credit| *credit == 100));
+    assert!(game.state.completed_games.values().all(|games| *games == 0));
+    // Whoever caused the abort loses credit, nobody loses rating or gets a counted match.
+    let (ratings, game) = play(NoContest, 0, &[0, 1]);
+    assert_eq!(ratings, [vec![1000; 5], vec![1000; 5]]);
+    assert_eq!(game.state.credit.values().filter(|c| **c == 90).count(), 2);
+    assert_eq!(game.state.credit.values().filter(|c| **c == 100).count(), 8);
     assert!(game.state.completed_games.values().all(|games| *games == 0));
     // The losing team was one short: they lose half, the leaver loses in full plus credit.
     let (ratings, game) = play(TeamWon, 1, &[0]);

@@ -50,7 +50,8 @@ message LaunchMatch { string match_id = 1; QueueMode mode = 2; repeated Team tea
 message PublishMatchRequest { ApiVersion api = 1; string auth_token = 2; string server_id = 3; uint64 generation = 4; string match_id = 5; string endpoint = 6; repeated PlayerAccess players = 7; }
 message PlayerAccess { string player_id = 1; string connection_token = 2; }
 enum MatchOutcome { MATCH_OUTCOME_UNSPECIFIED = 0; MATCH_OUTCOME_TEAM_WON = 1; MATCH_OUTCOME_DRAW = 2; MATCH_OUTCOME_NO_CONTEST = 3; }
-// Result of a two-team match. leaver_ids left for good before the end. Repeating a report is
+// Result of a two-team match. leaver_ids left for good before the end;
+// with NO_CONTEST they are the players who caused it: they lose credit, nobody loses rating. Repeating a report is
 // safe: code is ALREADY_SETTLED and nothing changes.
 message MatchReport { ApiVersion api = 1; string auth_token = 2; string server_id = 3; uint64 generation = 4; string match_id = 5; MatchOutcome outcome = 6; uint32 winning_team = 7; repeated string leaver_ids = 8; }
 message ReconcileRequest { string server_id = 1; uint64 generation = 2; repeated InstanceState instances = 3; string auth_token = 4; ApiVersion api = 5; }
