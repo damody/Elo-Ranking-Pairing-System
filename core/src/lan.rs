@@ -113,6 +113,8 @@ pub fn setup(folder: &Path, address: Ipv4Addr) -> anyhow::Result<Setup> {
             accounts_path: text(&private.join("accounts.jsonl")),
             accounts_key_path: text(&private.join("accounts.key")),
             mail_outbox_path: text(&mails),
+            backup_path: text(&folder.join("backups")),
+            backup_key_path: text(&private.join("backup.key")),
             state_path: text(&private.join("state.jsonl")),
             server_classes: [(
                 HOST_CLASS.to_owned(),

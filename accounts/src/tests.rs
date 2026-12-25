@@ -728,6 +728,71 @@ async fn a_deleted_account_leaves_nothing_behind() {
     let again = world.join(EMAIL).await;
     assert_ne!(again.player, player);
 }
+fn backups(folder: &Path) -> Vec<String> {
+    let names = std::fs::read_dir(folder).unwrap();
+    let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<_> = names.filter(|n| n.ends_with(".backup")).collect();
+    names.sort();
+    names
+}
+#[tokio::test]
+async fn one_backup_a_day_for_thirty_days_and_deleted_accounts_stay_deleted() {
+    use backup::{Backups, Restore};
+    let mut world = World::new();
+    let path = |name: &str| world.folder.path().join(name);
+    let (copies, key, accounts_key) = (path("copies"), path("backup.key"), path("accounts.key"));
+    let (accounts, restored) = (path("accounts.jsonl"), path("restored.jsonl"));
+    world.accounts.set_backups(Backups::open(&copies, &key, 30).unwrap());
+    let stays = world.join(EMAIL).await;
+    let goes = world.join("goes@example.com").await;
+    let back_up = |world: &World| world.accounts.back_up(|| Ok(b"play".to_vec()));
+    // Called every minute, and after a failure soon again.
+    world.accounts.back_up(|| anyhow::bail!("no disk"));
+    assert_eq!(backups(&copies), [""; 0]);
+    world.wait(10 * MINUTE);
+    for _ in 0..3 {
+        back_up(&world);
+        world.wait(MINUTE);
+    }
+    let first = backups(&copies);
+    assert_eq!(first.len(), 1);
+    let whole = std::fs::read(copies.join(&first[0])).unwrap();
+    let shown = String::from_utf8_lossy(&whole).into_owned();
+    assert!(!shown.contains(&stays.player.to_string()) && !shown.contains("argon2"));
+
+    world.accounts.delete(goes.player).await.unwrap();
+    let read = |file: &str| Restore::read(&copies.join(file), &key, &accounts_key);
+    let backup = read(&first[0]).unwrap();
+    assert_eq!((backup.accounts(), &backup.play[..]), (1, &b"play"[..]));
+    assert!(backup.deleted.contains(&goes.player));
+    assert!(read(&first[0]).unwrap().write(&accounts).is_err(), "never over a file");
+    backup.write(&restored).unwrap();
+    let text = std::fs::read_to_string(&restored).unwrap();
+    assert!(text.contains(&stays.player.to_string()) && !text.contains(&goes.player.to_string()));
+    assert!(text.contains(r#""logins":[]"#), "stolen logins must not come back");
+    // Without the list nobody could tell who was deleted.
+    let list = copies.join("deleted-accounts.txt");
+    let noted = std::fs::read(&list).unwrap();
+    std::fs::remove_file(&list).unwrap();
+    assert!(read(&first[0]).is_err());
+    std::fs::write(&list, noted).unwrap();
+
+    for day in 1..=40 {
+        world.wait(DAY);
+        back_up(&world);
+        assert_eq!(backups(&copies).len(), day.min(29) + 1, "day {day}");
+    }
+    assert!(!backups(&copies).contains(&first[0]));
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "", "no copy knows them any more");
+    // A restart does not start over, and what is too old goes even if nothing new can be made.
+    world.restart();
+    world.accounts.set_backups(Backups::open(&copies, &key, 30).unwrap());
+    back_up(&world);
+    assert_eq!(backups(&copies).len(), 30);
+    world.wait(31 * DAY);
+    world.accounts.back_up(|| anyhow::bail!("no disk"));
+    assert_eq!(backups(&copies), [""; 0]);
+}
 #[tokio::test]
 async fn the_file_survives_crashes_but_not_a_wrong_key() {
     let mut world = World::new();

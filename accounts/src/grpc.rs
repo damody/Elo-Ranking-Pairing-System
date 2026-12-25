@@ -93,7 +93,20 @@ fn answer(login: Login) -> Response<pb::LoginResponse> {
         player_id: login.player.to_string(),
         login_token: login.token,
         expires_at_ms: login.expires_ms as i64,
+        age_needed: login.age_needed,
     })
+}
+/// Nothing if the request names no age. Nothing about the younger ones may be stored, logged or
+/// counted.
+fn age(band: i32, guardian_agreed: bool) -> Result<Option<Age>, Status> {
+    match pb::AgeBand::try_from(band) {
+        Ok(pb::AgeBand::Adult) => Ok(Some(Age::Adult)),
+        Ok(pb::AgeBand::AgeBand13To17) if guardian_agreed => Ok(Some(Age::TeenGuardianAgreed)),
+        Ok(pb::AgeBand::AgeBand13To17) => Err(Error::GuardianNeeded.into()),
+        Ok(pb::AgeBand::Under13) => Err(Error::TooYoung.into()),
+        Ok(pb::AgeBand::Unspecified) => Ok(None),
+        Err(_) => Err(Status::invalid_argument("unknown age")),
+    }
 }
 
 #[tonic::async_trait]
@@ -125,13 +138,8 @@ impl AccountService for AccountGrpc {
         let r = request.into_inner();
         check(r.api.as_ref())?;
         // Before anything else, so that a refusal leaves no trace.
-        let age = match pb::AgeBand::try_from(r.age) {
-            Ok(pb::AgeBand::Adult) => Age::Adult,
-            Ok(pb::AgeBand::AgeBand13To17) if r.guardian_agreed => Age::TeenGuardianAgreed,
-            Ok(pb::AgeBand::AgeBand13To17) => return Err(Error::GuardianNeeded.into()),
-            Ok(pb::AgeBand::Under13) => return Err(Error::TooYoung.into()),
-            _ => return Err(Status::invalid_argument("the age is required")),
-        };
+        let age = age(r.age, r.guardian_agreed)?
+            .ok_or_else(|| Status::invalid_argument("the age is required"))?;
         let login = self
             .accounts
             .register(&r.email, &r.code, &r.password, age, source)
@@ -243,6 +251,20 @@ impl AccountService for AccountGrpc {
             .export(&r.login_token, &r.password, source, play)
             .await?;
         Ok(Response::new(pb::ExportResponse { document }))
+    }
+    async fn age(
+        &self,
+        request: Request<pb::AgeRequest>,
+    ) -> Result<Response<pb::AgeResponse>, Status> {
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        let player = self.accounts.player(&r.login_token)?;
+        if let Some(age) = age(r.age, r.guardian_agreed)? {
+            self.accounts.tell_age(&r.login_token, age).await?;
+        }
+        Ok(Response::new(pb::AgeResponse {
+            needed: self.accounts.age_needed(player),
+        }))
     }
     async fn delete_account(
         &self,

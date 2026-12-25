@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// How long replaced lines and logins that are over stay in the file at most.
 const TIDY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -68,6 +69,36 @@ impl Store {
         store.end_logins(now);
         store.rewrite()?;
         Ok(store)
+    }
+    /// Writes a file that is not there yet.
+    pub fn create(path: &Path, accounts: Vec<Account>) -> anyhow::Result<()> {
+        let lock = only_user(path)?;
+        anyhow::ensure!(!path.exists(), "there is an accounts file already");
+        let mut store = Self {
+            _lock: lock,
+            path: path.to_path_buf(),
+            file: None,
+            lines: 0,
+            damaged: false,
+            tidy_at: 0,
+            accounts: HashMap::new(),
+            by_email: HashMap::new(),
+        };
+        for account in accounts {
+            store.apply(account);
+        }
+        Ok(store.rewrite()?)
+    }
+    /// The accounts as in the file, but without their logins.
+    pub fn copy(&self) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+        let mut out = Zeroizing::new(Vec::new());
+        for account in self.accounts.values() {
+            let mut account = account.clone();
+            account.logins.clear();
+            serde_json::to_writer(&mut *out, &account)?;
+            out.push(b'\n');
+        }
+        Ok(out)
     }
     fn end_logins(&mut self, now: u64) {
         for account in self.accounts.values_mut() {

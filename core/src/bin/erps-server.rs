@@ -12,7 +12,7 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n       erps-server --new-key email|password CONFIG_PATH\n       erps-server --lan-test FOLDER [lan|ADDRESS][:PORT]\n\n--new-key puts a new key into the accounts key file; it is used from the next start on.\n--lan-test runs an encrypted server for this computer and its local network only. Certificates, accounts and mails are kept in the folder.\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
+            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n       erps-server --new-key email|password|backup CONFIG_PATH\n       erps-server --check-backup BACKUP CONFIG_PATH\n       erps-server --restore-backup BACKUP CONFIG_PATH\n       erps-server --lan-test FOLDER [lan|ADDRESS][:PORT]\n\n--new-key puts a new key into the accounts or backup key file; it is used from the next start on.\n--check-backup opens a backup completely and writes nothing.\n--restore-backup writes the accounts and ratings of a backup to the paths of the configuration. Stop the server and move the present files away first; it replaces nothing.\n--lan-test runs an encrypted server for this computer and its local network only. Certificates, accounts and mails are kept in the folder.\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
         );
         return Ok(());
     }
@@ -24,6 +24,13 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "accounts")]
     if args.first().map(String::as_str) == Some("--new-key") {
         return new_key(&args[1..]);
+    }
+    #[cfg(feature = "accounts")]
+    #[cfg(feature = "accounts")]
+    if let Some(command @ ("--check-backup" | "--restore-backup")) =
+        args.first().map(String::as_str)
+    {
+        return restore(&args[1..], command == "--restore-backup");
     }
     #[cfg(feature = "accounts")]
     if args.first().map(String::as_str) == Some("--lan-test") {
@@ -119,12 +126,20 @@ async fn lan_test(args: &[String]) -> anyhow::Result<()> {
 fn new_key(args: &[String]) -> anyhow::Result<()> {
     use erps_accounts::keys::{Keys, Kind};
     let [kind, config] = args else {
-        anyhow::bail!("expected: --new-key email|password CONFIG_PATH");
+        anyhow::bail!("expected: --new-key email|password|backup CONFIG_PATH");
     };
+    if kind == "backup" {
+        let Some(path) = erps::ErpsConfig::load(config)?.backup_key_path else {
+            anyhow::bail!("backup_key_path is not set");
+        };
+        erps_accounts::backup::new_key(path.as_ref())?;
+        println!("New backup key added. Keep a copy of the file somewhere else, then restart the server. The older keys are needed as long as there are backups made with them.");
+        return Ok(());
+    }
     let kind = match kind.as_str() {
         "email" => Kind::Email,
         "password" => Kind::Password,
-        _ => anyhow::bail!("the kind of key is email or password"),
+        _ => anyhow::bail!("the kind of key is email, password or backup"),
     };
     let config = erps::ErpsConfig::load(config)?;
     let Some(path) = config.accounts_key_path else {
@@ -132,6 +147,51 @@ fn new_key(args: &[String]) -> anyhow::Result<()> {
     };
     Keys::renew(path.as_ref(), kind)?;
     println!("New {} key added. Back up the key file, then restart the server. Keep the older keys until the server no longer reports accounts that need them.", kind.name());
+    Ok(())
+}
+#[cfg(feature = "accounts")]
+fn restore(args: &[String], write: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use erps_accounts::{backup::Restore, export::time};
+    let [file, config] = args else {
+        anyhow::bail!("expected: --check-backup|--restore-backup BACKUP CONFIG_PATH");
+    };
+    let config = erps::ErpsConfig::load(config)?;
+    config.validate()?;
+    let path = |path: &Option<String>, name| {
+        let path = path.as_ref().with_context(|| format!("{name} is not set"));
+        path.map(std::path::PathBuf::from)
+    };
+    let accounts = path(&config.accounts_path, "accounts_path")?;
+    let state = path(&config.state_path, "state_path")?;
+    let backup = Restore::read(
+        file.as_ref(),
+        &path(&config.backup_key_path, "backup_key_path")?,
+        &path(&config.accounts_key_path, "accounts_key_path")?,
+    )?;
+    let deleted = || backup.deleted.iter().copied();
+    let deleted: Vec<_> = deleted().map(erps::id::PlayerId::from_uuid).collect();
+    let made = time(backup.made_ms);
+    if write {
+        anyhow::ensure!(
+            !accounts.exists() && !state.exists(),
+            "move the present files away first: {} and {}",
+            accounts.display(),
+            state.display()
+        );
+    }
+    let to = write.then_some(state.as_path());
+    let profiles = erps::store::FileStore::restore(&backup.play, deleted, to)?;
+    let count = backup.accounts();
+    if write {
+        // Both or none, so that it can simply be tried again.
+        backup.write(&accounts).inspect_err(|_| {
+            let _ = std::fs::remove_file(&state);
+        })?;
+        println!("Restored {count} accounts and the ratings of {profiles} players from {made} UTC. Everybody has to log in again. What changed after that time is lost, new passwords included.");
+    } else {
+        println!("The backup from {made} UTC is good: {count} accounts and the ratings of {profiles} players. Nothing was written.");
+    }
     Ok(())
 }
 #[cfg(feature = "accounts")]
@@ -173,5 +233,13 @@ async fn serve_accounts(
             },
         },
     )?;
+    match (&config.backup_path, &config.backup_key_path) {
+        (Some(folder), Some(key)) => accounts.set_backups(erps_accounts::backup::Backups::open(
+            folder.as_ref(),
+            key.as_ref(),
+            config.backup_keep_days,
+        )?),
+        _ => eprintln!("WARNING: no backup_path; the accounts are not backed up"),
+    }
     erps::grpc::serve_with_accounts(listen, config, Arc::new(accounts), servers, shutdown).await
 }

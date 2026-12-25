@@ -448,12 +448,113 @@ async fn children_cannot_sign_up_and_leave_no_trace() {
     };
     let login = accounts.register(email, &code, GOOD, teen).await.unwrap();
     let text = accounts.export_data(&login.token, GOOD).await.unwrap();
-    assert!(text.contains("註冊時 13 到 17 歲，並表示監護人同意"));
+    assert!(text.contains("填寫時 13 到 17 歲，並表示監護人同意"));
     let adult = join(&server, folder.path(), "player@example.com").await;
     let text = accounts.export_data(&adult.token, GOOD).await.unwrap();
-    assert!(text.contains("註冊時已滿 18 歲"));
+    assert!(text.contains("填寫時已滿 18 歲"));
 }
 
+/// Accounts from before the age was asked, with new and with stored logins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_account_tells_its_age_before_it_can_queue() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = start(folder.path());
+    let known = join(&server, folder.path(), "known@example.com").await;
+    let old = join(&server, folder.path(), "old@example.com").await;
+    assert!(!known.age_needed && !old.age_needed);
+    drop(server);
+    let path = folder.path().join("accounts.jsonl");
+    let read = || std::fs::read_to_string(&path).unwrap();
+    let forget = |line: &str| match line.contains(&old.player_id) {
+        true => line.replace(r#""age":"adult","#, "") + "\n",
+        false => line.to_owned() + "\n",
+    };
+    let text: String = read().lines().map(forget).collect();
+    assert_eq!(text.matches(r#""age":"#).count(), 1);
+    std::fs::write(&path, text).unwrap();
+
+    let server = start(folder.path());
+    let mut accounts = server.accounts().await;
+    let login = accounts.login("old@example.com", GOOD).await.unwrap();
+    assert!(login.age_needed);
+    assert!(accounts.age_needed(&old.token).await.unwrap());
+    assert!(!accounts.age_needed(&known.token).await.unwrap());
+    let stranger = accounts.tell_age("made up", Age::Adult).await;
+    assert_eq!(refusal(stranger), Refusal::LoginExpired);
+
+    let reason = |result: Result<erps_client::Operation, Error>| {
+        let error = result.err().expect("this must be refused");
+        error.reason().unwrap().to_owned()
+    };
+    let regions = || ["tw".to_owned()];
+    let mode = QueueMode::OneVsOne;
+    let mut client = Client::connect(server.options(&old.token)).await.unwrap();
+    let mut friend = Client::connect(server.options(&known.token)).await.unwrap();
+    let party = client.create_party("Two").await.unwrap();
+    let alone = client.enqueue(&party.entity_id, party.revision, mode, regions());
+    assert_eq!(reason(alone.await), erps_client::AGE_NEEDED);
+    // Nor may a friend take them along.
+    let theirs = friend.create_party("Two").await.unwrap();
+    client
+        .leave_party(&party.entity_id, party.revision)
+        .await
+        .unwrap();
+    let invite = friend
+        .create_invite(&theirs.entity_id, theirs.revision, 60, 1)
+        .await
+        .unwrap();
+    let both = client.join_party(invite).await.unwrap();
+    let led = friend.enqueue(&theirs.entity_id, both.revision, mode, regions());
+    assert_eq!(reason(led.await), erps_client::PARTY_AGE_NEEDED);
+
+    let before = read();
+    let refused = [
+        (Age::Under13, Refusal::TooYoung),
+        (
+            Age::Teen {
+                guardian_agreed: false,
+            },
+            Refusal::GuardianNeeded,
+        ),
+    ];
+    for (age, why) in refused {
+        assert_eq!(refusal(accounts.tell_age(&old.token, age).await), why);
+    }
+    assert_eq!(read(), before, "a refusal leaves no trace");
+    assert!(accounts.age_needed(&old.token).await.unwrap());
+
+    let teen = Age::Teen {
+        guardian_agreed: true,
+    };
+    accounts.tell_age(&old.token, teen).await.unwrap();
+    // Told once: later answers change nothing, and the open connection goes on.
+    accounts.tell_age(&old.token, Age::Adult).await.unwrap();
+    assert_eq!(
+        read()
+            .lines()
+            .last()
+            .unwrap()
+            .matches("teen_guardian_agreed")
+            .count(),
+        1
+    );
+    client
+        .leave_party(&theirs.entity_id, both.revision)
+        .await
+        .unwrap();
+    let party = client.create_party("Solo").await.unwrap();
+    let queued = client.enqueue(
+        party.entity_id,
+        party.revision,
+        QueueMode::FiveVsFive,
+        regions(),
+    );
+    queued.await.unwrap();
+    drop(server);
+    let server = start(folder.path());
+    let login = server.accounts().await.login("old@example.com", GOOD).await;
+    assert!(!login.unwrap().age_needed);
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_player_gets_everything_stored_about_them_and_nobody_else_does() {
     let folder = tempfile::tempdir().unwrap();

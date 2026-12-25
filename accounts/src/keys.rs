@@ -197,7 +197,7 @@ fn new_line(kind: Kind) -> anyhow::Result<String> {
 }
 /// Replaces the key file as a whole, readable for its owner only. On Windows the rights come
 /// from the folder.
-fn write(path: &Path, text: &str) -> anyhow::Result<()> {
+pub(crate) fn write(path: &Path, text: &str) -> anyhow::Result<()> {
     if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
         fs::create_dir_all(folder)?;
     }

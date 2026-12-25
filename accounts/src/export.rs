@@ -70,8 +70,8 @@ pub(crate) const NOTES: &[&str] = &[
 
 pub(crate) fn age(age: Option<Age>) -> &'static str {
     match age {
-        Some(Age::Adult) => "註冊時已滿 18 歲",
-        Some(Age::TeenGuardianAgreed) => "註冊時 13 到 17 歲，並表示監護人同意",
+        Some(Age::Adult) => "填寫時已滿 18 歲",
+        Some(Age::TeenGuardianAgreed) => "填寫時 13 到 17 歲，並表示監護人同意",
         None => "沒有問過",
     }
 }

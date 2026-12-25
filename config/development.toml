@@ -22,6 +22,8 @@ graceful_shutdown_seconds = 10
 # player_auth = "account"
 # accounts_path = "target/dev/accounts.jsonl"
 # accounts_key_path = "target/dev/accounts.key"
+# backup_path = "target/dev/backups"
+# backup_key_path = "target/dev/backup.key"
 # mail_outbox_path = "target/dev/mail.txt"
 
 [server_classes.standard]

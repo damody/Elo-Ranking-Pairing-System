@@ -149,6 +149,10 @@ pub trait PlayerProfileProvider: Send + Sync {
         }
         Ok(())
     }
+    /// All profiles for a backup, without running matches. Nothing if they are not kept.
+    fn copy(&self) -> std::io::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
     /// Matches that were running when the previous process stopped.
     fn open_matches(&self) -> Vec<MatchRecord> {
         Vec::new()

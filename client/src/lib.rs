@@ -35,6 +35,10 @@ pub enum Error {
 pub const GAME_VERSION: &str = "game-version";
 /// The same, but somebody else in the party has another version.
 pub const PARTY_GAME_VERSION: &str = "party-game-version";
+/// The account is from before the age was asked; see [`account::AccountClient::tell_age`].
+pub const AGE_NEEDED: &str = "age-needed";
+/// The same, but for somebody else in the party.
+pub const PARTY_AGE_NEEDED: &str = "party-age-needed";
 impl Error {
     /// The server's fixed name for why it refused, where it has one.
     pub fn reason(&self) -> Option<&str> {

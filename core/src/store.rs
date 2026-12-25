@@ -103,6 +103,34 @@ impl FileStore {
     pub fn sync(&self) -> io::Result<()> {
         self.inner.sync()
     }
+    /// Checks what [`PlayerProfileProvider::copy`] gave for a backup, and writes it without the
+    /// deleted players into a file that is not there yet. Without a path it only checks.
+    pub fn restore(copy: &[u8], deleted: Vec<PlayerId>, path: Option<&Path>) -> io::Result<usize> {
+        let mut data = Data {
+            file: None,
+            lines: 0,
+            damaged: false,
+            profiles: BTreeMap::new(),
+            matches: BTreeMap::new(),
+        };
+        let damaged = |_| io::Error::new(io::ErrorKind::InvalidData, "a profile is damaged");
+        data.replay(copy).map_err(damaged)?;
+        data.apply(Changes {
+            deleted,
+            ..Default::default()
+        });
+        if let Some(path) = path {
+            let _lock = only_user(path)?;
+            if path.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "there is a state file already",
+                ));
+            }
+            data.rewrite(path)?;
+        }
+        Ok(data.profiles.len())
+    }
     pub fn players(&self) -> usize {
         self.inner.data.lock().profiles.len()
     }
@@ -288,6 +316,20 @@ impl PlayerProfileProvider for FileStore {
         self.inner
             .commit(changes)
             .map_err(|error| ProfileError::Unavailable(error.to_string()))
+    }
+    fn copy(&self) -> io::Result<Vec<u8>> {
+        // Written down outside of the lock, the authority waits for it.
+        let profiles = self.inner.data.lock().profiles.clone();
+        let mut out = Vec::new();
+        for (player, profile) in profiles {
+            let step = Changes {
+                profiles: BTreeMap::from([(player, profile)]),
+                ..Default::default()
+            };
+            serde_json::to_writer(&mut out, &step)?;
+            out.push(b'\n');
+        }
+        Ok(out)
     }
     fn open_matches(&self) -> Vec<MatchRecord> {
         self.inner.data.lock().matches.values().cloned().collect()

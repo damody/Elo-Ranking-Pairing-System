@@ -16,12 +16,16 @@ pub struct Login {
     pub token: String,
     /// The player has to type the password again after this, or after 30 days without playing.
     pub expires_at_ms: i64,
+    /// The account is from before the age was asked: ask it now and send it with
+    /// [`AccountClient::tell_age`]. Queueing is refused until then.
+    pub age_needed: bool,
 }
 impl std::fmt::Debug for Login {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Login")
             .field("player_id", &self.player_id)
             .field("expires_at_ms", &self.expires_at_ms)
+            .field("age_needed", &self.age_needed)
             .finish_non_exhaustive()
     }
 }
@@ -40,6 +44,16 @@ pub enum Age {
         guardian_agreed: bool,
     },
     Adult,
+}
+impl Age {
+    fn parts(self) -> (i32, bool) {
+        let (band, guardian_agreed) = match self {
+            Self::Under13 => (pb::AgeBand::Under13, false),
+            Self::Teen { guardian_agreed } => (pb::AgeBand::AgeBand13To17, guardian_agreed),
+            Self::Adult => (pb::AgeBand::Adult, false),
+        };
+        (band as i32, guardian_agreed)
+    }
 }
 /// Why a request was refused, for the text to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +117,7 @@ fn login(response: pb::LoginResponse) -> Login {
         player_id: response.player_id,
         token: response.login_token,
         expires_at_ms: response.expires_at_ms,
+        age_needed: response.age_needed,
     }
 }
 impl AccountClient {
@@ -144,12 +159,7 @@ impl AccountClient {
         age: Age,
     ) -> Result<Login, Error> {
         let mut request = Self::new_password(email, code, password);
-        let (age, guardian_agreed) = match age {
-            Age::Under13 => (pb::AgeBand::Under13, false),
-            Age::Teen { guardian_agreed } => (pb::AgeBand::AgeBand13To17, guardian_agreed),
-            Age::Adult => (pb::AgeBand::Adult, false),
-        };
-        (request.age, request.guardian_agreed) = (age as i32, guardian_agreed);
+        (request.age, request.guardian_agreed) = age.parts();
         Ok(login(self.rpc.register(request).await?.into_inner()))
     }
     /// Also logs every other device out.
@@ -238,6 +248,29 @@ impl AccountClient {
             password: password.into(),
         };
         Ok(self.rpc.export_data(request).await?.into_inner().document)
+    }
+    /// Whether the age of this account was never asked. For a player who comes back with a
+    /// stored token; a new [`Login`] says it by itself.
+    pub async fn age_needed(&mut self, token: &str) -> Result<bool, Error> {
+        self.age(token, (0, false)).await
+    }
+    /// Tells it, under the same rules as at sign-up. It cannot be changed later. As there, send
+    /// nothing for players under 13; they can only delete the account.
+    pub async fn tell_age(&mut self, token: &str, age: Age) -> Result<(), Error> {
+        self.age(token, age.parts()).await.map(drop)
+    }
+    async fn age(
+        &mut self,
+        token: &str,
+        (age, guardian_agreed): (i32, bool),
+    ) -> Result<bool, Error> {
+        let request = pb::AgeRequest {
+            api: Some(api()),
+            login_token: token.into(),
+            age,
+            guardian_agreed,
+        };
+        Ok(self.rpc.age(request).await?.into_inner().needed)
     }
     /// Deletes account, ratings and block list for good.
     pub async fn delete_account(&mut self, token: &str, password: &str) -> Result<(), Error> {

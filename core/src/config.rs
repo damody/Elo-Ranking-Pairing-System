@@ -53,6 +53,11 @@ pub struct ErpsConfig {
     /// is worthless. Back them up in different places.
     pub accounts_path: Option<String>,
     pub accounts_key_path: Option<String>,
+    /// Folder for the encrypted backup of accounts and ratings made once a day, and the file
+    /// with its key, which must not be in that folder. Each backup is deleted after so many days.
+    pub backup_path: Option<String>,
+    pub backup_key_path: Option<String>,
+    pub backup_keep_days: u32,
     /// Development only: mails are written to this file instead of being sent.
     pub mail_outbox_path: Option<String>,
     /// Mails sent per day at most, over all players.
@@ -147,6 +152,9 @@ impl Default for ErpsConfig {
             player_auth: PlayerAuth::Development,
             accounts_path: None,
             accounts_key_path: None,
+            backup_path: None,
+            backup_key_path: None,
+            backup_keep_days: 30,
             mail_outbox_path: None,
             mails_per_day: 500,
             password_memory_kib: 64 * 1024,
@@ -192,6 +200,8 @@ pub enum ConfigError {
         "player_auth = \"device\" and mail_outbox_path are for development on one machine only"
     )]
     DevelopmentOnly,
+    #[error("backups need player_auth = \"account\", backup_path, backup_key_path and 1 to 365 for backup_keep_days")]
+    Backups,
     #[error("player_auth = \"account\" needs accounts_path and accounts_key_path")]
     AccountFiles,
     #[error("a public server needs at least password_memory_kib = 19456 and password_passes = 2")]
@@ -294,6 +304,13 @@ impl ErpsConfig {
             && (self.accounts_path.is_none() || self.accounts_key_path.is_none())
         {
             return Err(ConfigError::AccountFiles);
+        }
+        if self.backup_path.is_some() || self.backup_key_path.is_some() {
+            let complete = self.backup_path.is_some() && self.backup_key_path.is_some();
+            let accounts = self.player_auth == PlayerAuth::Account;
+            if !complete || !accounts || !(1..=365).contains(&self.backup_keep_days) {
+                return Err(ConfigError::Backups);
+            }
         }
         if !development && (self.password_memory_kib < 19_456 || self.password_passes < 2) {
             return Err(ConfigError::PasswordCost);

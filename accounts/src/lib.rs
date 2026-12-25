@@ -5,6 +5,7 @@
 //! against is in `docs/plans/2026-12-25-matchmaking/accounts-security.md` of the game.
 #![forbid(unsafe_code)]
 
+pub mod backup;
 pub mod email;
 pub mod export;
 pub mod grpc;
@@ -14,6 +15,7 @@ pub mod mail;
 pub mod password;
 mod store;
 
+use backup::Backups;
 use email::Email;
 use keys::Keys;
 use limits::{Limits, Rule};
@@ -100,7 +102,7 @@ pub enum Error {
     Storage,
 }
 
-/// What is known of a player's age: how it was when they signed up, never a date of birth.
+/// What is known of a player's age: how it was when they were asked, never a date of birth.
 /// There is nothing for younger players, because nothing is stored of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,6 +153,8 @@ pub struct Login {
     pub player: Uuid,
     pub token: String,
     pub expires_ms: u64,
+    /// The account is from before the age was asked.
+    pub age_needed: bool,
 }
 
 /// The live logins by token fingerprint. Checked for every new connection, so it never waits
@@ -160,6 +164,8 @@ struct Index {
     logins: HashMap<String, (Uuid, LoginRecord)>,
     /// Players whose logins were used on a new day; written with the next [`Accounts::flush`].
     used: HashSet<Uuid>,
+    /// Players whose age was never asked. They cannot queue.
+    ageless: HashSet<Uuid>,
 }
 /// Everything that is stored. Only touched on threads that may wait for the disk.
 struct Vault {
@@ -181,6 +187,11 @@ impl Vault {
         index
             .logins
             .retain(|_, (player, _)| *player != account.player);
+        if account.age.is_none() {
+            index.ageless.insert(account.player);
+        } else {
+            index.ageless.remove(&account.player);
+        }
         for login in account.logins {
             index
                 .logins
@@ -212,6 +223,7 @@ pub const CHECK_TIME: std::ops::RangeInclusive<Duration> =
 pub struct Accounts {
     vault: Arc<Mutex<Vault>>,
     index: Arc<RwLock<Index>>,
+    backups: Arc<Mutex<Option<Backups>>>,
     limits: Mutex<Limits>,
     /// By address fingerprint and purpose. Lost in a restart; players ask for a new one, which
     /// the stored limits count as usual.
@@ -304,9 +316,11 @@ impl Accounts {
             .flat_map(|account| account.logins.iter().map(|login| (account.player, login)))
             .map(|(player, login)| (login.token.clone(), (player, login.clone())))
             .collect();
+        let ageless = |a: &&Account| a.age.is_none();
         let index = Arc::new(RwLock::new(Index {
             logins,
             used: HashSet::new(),
+            ageless: store.accounts().filter(ageless).map(|a| a.player).collect(),
         }));
         Ok(Self {
             hasher,
@@ -317,12 +331,39 @@ impl Accounts {
                 index: index.clone(),
             })),
             index,
+            backups: Arc::default(),
             limits: Mutex::new(limits),
             codes: Mutex::default(),
             mailer,
             mails_per_day: settings.mails_per_day,
             clock,
         })
+    }
+    pub fn set_backups(&self, backups: Backups) {
+        *lock(&self.backups) = Some(backups);
+    }
+    /// Makes the backup of the day if it is due, and deletes those that are too old. Call it
+    /// about once a minute; `play` gives what the matchmaking has stored.
+    pub fn back_up(&self, play: impl FnOnce() -> anyhow::Result<Vec<u8>>) {
+        let now = self.now();
+        let mut backups = lock(&self.backups);
+        let Some(backups) = backups.as_mut() else {
+            return;
+        };
+        if let Err(error) = backups.expire(now) {
+            tracing::error!(%error, "old backups could not be deleted");
+        }
+        if !backups.due(now) {
+            return;
+        }
+        let made = || {
+            let accounts = lock(&self.vault).store.copy()?;
+            backups.write(now, &accounts, &Zeroizing::new(play()?))
+        };
+        match { made }() {
+            Ok(()) => tracing::info!("the accounts were backed up"),
+            Err(error) => tracing::error!(%error, "THE ACCOUNTS COULD NOT BE BACKED UP"),
+        }
     }
     /// How long one password check takes on this machine; should be within [`CHECK_TIME`].
     pub fn check_time(&self) -> Duration {
@@ -644,6 +685,28 @@ impl Accounts {
         }
         Ok(player)
     }
+    /// Whether the account is from before the age was asked. Never waits for the disk.
+    pub fn age_needed(&self, player: Uuid) -> bool {
+        let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+        index.ageless.contains(&player)
+    }
+    /// Stores the age of an account that has none. What was once told stays.
+    pub async fn tell_age(&self, token: &str, age: Age) -> Result<(), Error> {
+        let player = self.player(token)?;
+        if !self.age_needed(player) {
+            return Ok(());
+        }
+        self.stored(move |vault| {
+            let account = vault.store.by_player(player).cloned();
+            let mut account = account.ok_or(Error::LoginExpired)?;
+            if account.age.is_none() {
+                account.age = Some(age);
+                vault.put(account, true)?;
+            }
+            Ok(())
+        })
+        .await
+    }
     /// Stores which logins were used lately, and once a day takes out of the files what is over
     /// or was replaced: logins, old passwords, attempts. Call it about once a minute; a crash
     /// before it only makes a login end up to a day early.
@@ -760,12 +823,21 @@ impl Accounts {
         let email = Email::parse(new).ok_or(Error::Email)?;
         let player = self.player(token)?;
         let (id, source) = (self.keys.email(&email), limits::source(source));
-        self.redeem(&for_player(&id, player), Purpose::ChangeEmail, code, &source)?;
+        self.redeem(
+            &for_player(&id, player),
+            Purpose::ChangeEmail,
+            code,
+            &source,
+        )?;
         let (ids, current) = (self.keys.emails(&email), id.clone());
         let address = Some(self.sealed(&email)?);
         let before = self
             .stored(move |vault| {
-                if vault.store.by_email(&ids).is_some_and(|a| a.player != player) {
+                if vault
+                    .store
+                    .by_email(&ids)
+                    .is_some_and(|a| a.player != player)
+                {
                     return Err(Error::WrongCode);
                 }
                 let before = vault.store.by_player(player).cloned();
@@ -858,9 +930,23 @@ impl Accounts {
     /// mails.
     pub async fn delete(&self, player: Uuid) -> Result<(), Error> {
         let email = self.address(player).await?;
+        // First, or a backup could bring the account back. Not within `stored`: `back_up` takes
+        // the two locks the other way round.
+        let (backups, now) = (self.backups.clone(), self.now());
+        tokio::task::spawn_blocking(move || match lock(&backups).as_ref() {
+            Some(backups) => backups.note_deleted(player, now),
+            None => Ok(()),
+        })
+        .await
+        .map_err(|_| Error::Storage)?
+        .map_err(|error| {
+            tracing::error!(kind = ?error.kind(), "a deletion could not be noted for the backups");
+            Error::Storage
+        })?;
         self.stored(move |vault| {
             let mut index = vault.index.write().unwrap_or_else(PoisonError::into_inner);
             index.logins.retain(|_, (owner, _)| *owner != player);
+            index.ageless.remove(&player);
             drop(index);
             vault.store.delete(player)
         })
@@ -893,6 +979,7 @@ fn add_login(account: &mut Account, now: u64) -> Result<Login, Error> {
         player: account.player,
         token,
         expires_ms: now + LOGIN_LONGEST_MS,
+        age_needed: account.age.is_none(),
     })
 }
 

@@ -30,6 +30,12 @@ accounts_path = "C:/secure/erps/accounts.jsonl"
 # Created at the first start. Without this file nobody can log in any more: back it up, but
 # never in the same place as the accounts.
 accounts_key_path = "C:/secure/erps-key/accounts.key"
+# Accounts and ratings, encrypted, once a day; each is deleted after so many days. Copy the
+# folder to another machine. Keep copies of both key files somewhere else: without them every
+# backup is worthless, and with them anybody can read it.
+backup_path = "C:/secure/erps-backup"
+backup_key_path = "C:/secure/erps-key/backup.key"
+backup_keep_days = 30
 mails_per_day = 500
 # The server reports at its start how long one password check takes; aim for 100 to 300 ms.
 password_memory_kib = 65536

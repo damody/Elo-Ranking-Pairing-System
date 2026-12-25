@@ -255,6 +255,9 @@ const UNSUPPORTED_API: &str = "unsupported API major version";
 /// (or newer) than every server's, or its members run different ones.
 pub const GAME_VERSION: &str = "game-version";
 pub const PARTY_GAME_VERSION: &str = "party-game-version";
+/// Or the account is from before the age was asked: the player's own, or a party member's.
+pub const AGE_NEEDED: &str = "age-needed";
+pub const PARTY_AGE_NEEDED: &str = "party-age-needed";
 fn refusal(reason: &'static str, text: &str) -> Status {
     let mut status = Status::failed_precondition(text);
     let reason = tonic::metadata::MetadataValue::from_static(reason);
@@ -318,6 +321,10 @@ fn party_status(e: impl std::fmt::Display) -> Status {
 
 pub trait TokenValidator: Send + Sync + 'static {
     fn validate(&self, token: &str) -> Result<PlayerId, Status>;
+    /// Whether the player has to tell their age before they can queue.
+    fn age_needed(&self, _player: PlayerId) -> bool {
+        false
+    }
 }
 pub trait ServerTokenValidator: Send + Sync + 'static {
     fn validate(&self, token: &str, server: ServerId) -> Result<(), Status>;
@@ -701,6 +708,7 @@ impl MatchmakingService for MatchmakingGrpc {
         request: Request<pb::EnqueueRequest>,
     ) -> Result<Response<pb::OperationResult>, Status> {
         let req = request.into_inner();
+        let validator = self.validator.clone();
         let value = self
             .core
             .call(move |s| {
@@ -714,6 +722,13 @@ impl MatchmakingService for MatchmakingGrpc {
                     .parties
                     .get(&id)
                     .ok_or_else(|| Status::not_found("party"))?;
+                if validator.age_needed(player) {
+                    return Err(refusal(AGE_NEEDED, "tell your age first"));
+                }
+                if eligibility.members.iter().any(|m| validator.age_needed(*m)) {
+                    let text = "a party member has to tell their age first";
+                    return Err(refusal(PARTY_AGE_NEEDED, text));
+                }
                 if eligibility.members.iter().any(|member| {
                     s.offline.contains(member) || !s.player_sessions.contains_key(member)
                 }) {
@@ -1514,6 +1529,8 @@ async fn serve_all(
         Some(path) => Arc::new(crate::store::FileStore::open(path)?),
         None => Arc::new(MemoryProfileProvider::default()),
     };
+    #[cfg(feature = "accounts")]
+    let stored = Arc::downgrade(&profiles);
     let core = CoreHandle::spawn_epoch(config, profiles, crate::clock::Clock::system().now_ms());
     let matchmaking = pb::matchmaking_service_server::MatchmakingServiceServer::new(
         MatchmakingGrpc::with_validator(core.clone(), validator),
@@ -1527,11 +1544,15 @@ async fn serve_all(
         let weak = Arc::downgrade(&accounts);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                let Some(accounts) = weak.upgrade() else {
+                let (Some(accounts), Some(stored)) = (weak.upgrade(), stored.upgrade()) else {
                     return;
                 };
-                let _ = tokio::task::spawn_blocking(move || accounts.flush()).await;
+                let work = move || {
+                    accounts.flush();
+                    accounts.back_up(|| Ok(stored.copy()?));
+                };
+                let _ = tokio::task::spawn_blocking(work).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
         pb::account_service_server::AccountServiceServer::new(

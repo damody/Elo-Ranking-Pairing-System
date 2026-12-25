@@ -124,7 +124,12 @@ enum AgeBand { AGE_BAND_UNSPECIFIED = 0; AGE_BAND_UNDER_13 = 1; AGE_BAND_13_TO_1
 message NewPasswordRequest { ApiVersion api = 1; string email = 2; string code = 3; string password = 4; AgeBand age = 5; bool guardian_agreed = 6; }
 message LoginRequest { ApiVersion api = 1; string email = 2; string password = 3; }
 // login_token is the auth_token of ConnectRequest.
-message LoginResponse { string player_id = 1; string login_token = 2; int64 expires_at_ms = 3; }
+// age_needed: this account is from before the age was asked. It cannot queue until Age tells it.
+message LoginResponse { string player_id = 1; string login_token = 2; int64 expires_at_ms = 3; bool age_needed = 4; }
+// Tells the age of such an account, once, under the rules of Register. Without an age it only
+// asks whether one is needed.
+message AgeRequest { ApiVersion api = 1; string login_token = 2; AgeBand age = 3; bool guardian_agreed = 4; }
+message AgeResponse { bool needed = 1; }
 message ChangePasswordRequest { ApiVersion api = 1; string login_token = 2; string old_password = 3; string new_password = 4; }
 message LogoutRequest { ApiVersion api = 1; string login_token = 2; bool everywhere = 3; }
 message DeleteAccountRequest { ApiVersion api = 1; string login_token = 2; string password = 3; }
@@ -147,4 +152,5 @@ service AccountService {
   rpc RequestEmailChange(EmailChangeCodeRequest) returns (CodeResponse);
   rpc ChangeEmail(EmailChangeRequest) returns (AccountResult);
   rpc ExportData(ExportRequest) returns (ExportResponse);
+  rpc Age(AgeRequest) returns (AgeResponse);
 }

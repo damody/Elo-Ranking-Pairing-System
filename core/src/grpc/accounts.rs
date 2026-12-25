@@ -18,6 +18,9 @@ impl TokenValidator for Accounts {
     fn validate(&self, token: &str) -> Result<PlayerId, Status> {
         Ok(PlayerId::from_uuid(self.player(token)?))
     }
+    fn age_needed(&self, player: PlayerId) -> bool {
+        Accounts::age_needed(self, player.as_uuid())
+    }
 }
 #[tonic::async_trait]
 impl Players for CoreHandle {
