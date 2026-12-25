@@ -39,6 +39,9 @@ pub struct Scenario {
     /// Chance that one player accepts but never enters the match. It is called off after a
     /// minute; the others go back to the queue with their waiting time.
     pub no_show: f64,
+    /// Share of the way back to 1000 every rating goes per match. For comparison only; the
+    /// server has no such rule.
+    pub pull: f64,
     /// True strength of every bot; `None` lets them play exactly as the matchmaker assumes.
     pub bot_skill: Option<f64>,
     /// How many others every player keeps off their team.
@@ -62,6 +65,7 @@ impl Default for Scenario {
             break_minutes: 3.0,
             refusal: 0.01,
             no_show: 0.0,
+            pull: 0.0,
             bot_skill: None,
             blocked_players: 0,
             blocked_from: 1.0,
@@ -94,6 +98,8 @@ pub struct Quality {
     /// How ratings relate to true skill at the end.
     pub correlation: f64,
     pub rating_error: f64,
+    /// Standard deviation of all ratings; of true skill it is `skill_spread`.
+    pub rating_spread: f64,
     pub games_per_player: f64,
     pub rounds: usize,
     pub slowest_round_us: u64,
@@ -387,6 +393,10 @@ pub fn run(scenario: &Scenario) -> Quality {
     let tail = ((biases.len().max(1) - 1) as f64 * 0.95) as usize;
     result.win_bias_p95 = biases.get(tail).copied().unwrap_or(0.0);
     (result.correlation, result.rating_error) = accuracy(&players);
+    let ratings: Vec<f64> = players.iter().map(|p| f64::from(p.rating)).collect();
+    let centre = mean(&ratings);
+    let squares: Vec<f64> = ratings.iter().map(|r| (r - centre).powi(2)).collect();
+    result.rating_spread = mean(&squares).sqrt();
     result.games_per_player =
         players.iter().map(|p| f64::from(p.games)).sum::<f64>() / players.len().max(1) as f64;
     result
@@ -521,6 +531,11 @@ fn settle(game: &Playing, players: &mut [Player], scenario: &Scenario, rng: &mut
     for (team, changes) in game.teams.iter().zip(changes.into_iter().flatten()) {
         for (player, change) in team.iter().zip(changes) {
             players[*player].rating += change;
+            if scenario.pull > 0.0 {
+                // Rounded by chance, or small pulls would never happen.
+                let back = f64::from(1000 - players[*player].rating) * scenario.pull;
+                players[*player].rating += (back + rng.unit()).floor() as i32;
+            }
             players[*player].games += 1;
         }
     }

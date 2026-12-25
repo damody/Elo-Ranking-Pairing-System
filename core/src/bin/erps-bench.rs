@@ -498,8 +498,11 @@ fn rounds(players: usize) {
     }
 }
 
+/// Connections before a simulated player leaves for good.
+const LIVES: usize = 10;
+
 /// How good a simulated player really is. Results have to follow from something like this:
-/// with coin flips the ratings drift apart without end, until nobody fits anybody.
+/// with coin flips the ratings say nothing.
 fn skill(player: &str) -> f64 {
     let mut state = player
         .bytes()
@@ -621,9 +624,14 @@ async fn soak(players: usize, seconds: u64) {
         tokio::spawn(async move {
             let mut round = number as u64;
             let mut blocked = false;
+            let mut life = 0;
             loop {
+                life += 1;
+                // Nobody plays forever: a new person takes the place now and then. Besides,
+                // ratings drift apart with thousands of matches each (see `erps-sim years`).
+                blocked &= life % LIVES != 0;
                 // A new connection now and then, as after a crash of the game.
-                let options = target.options(format!("soak-{number}"));
+                let options = target.options(format!("soak-{number}-{}", life / LIVES));
                 let Ok(mut client) = Client::connect(options).await else {
                     seen.refused.fetch_add(1, Relaxed);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -635,6 +643,9 @@ async fn soak(players: usize, seconds: u64) {
                     let others: Vec<String> = {
                         let mut ids = seen.ids.lock().unwrap();
                         ids.push(id);
+                        if ids.len() > 1000 {
+                            ids.drain(..500);
+                        }
                         ids.iter()
                             .rev()
                             .skip(1)

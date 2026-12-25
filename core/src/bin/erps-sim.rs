@@ -85,9 +85,9 @@ fn main() -> anyhow::Result<()> {
         match arg.as_str() {
             "--seed" => seed = number()?,
             "--workers" => workers = number()?.clamp(1, 24) as usize,
-            "players" | "bots" | "strength" | "blocks" | "absent" | "ratings" | "premades" => reports.push(arg),
+            "players" | "bots" | "strength" | "blocks" | "absent" | "years" | "ratings" | "premades" => reports.push(arg),
             _ => anyhow::bail!(
-                "Usage: erps-sim [players] [bots] [strength] [blocks] [absent] [ratings] [premades] [--seed N] [--workers N]"
+                "Usage: erps-sim [players] [bots] [strength] [blocks] [absent] [years] [ratings] [premades] [--seed N] [--workers N]"
             ),
         }
     }
@@ -219,6 +219,42 @@ fn main() -> anyhow::Result<()> {
                         of(&|q| q.stuck as f64, 0),
                         of(&|q| 100.0 * q.win_bias, 1),
                         of(&|q| q.slowest_round_us as f64 / 1e3, 1),
+                    );
+                }
+            }
+            "years" => {
+                println!("\n## After very many matches, bots included\n");
+                println!("| scenario | games each | rating spread | rating~skill | wait median | wait 95% | win bias | skill range |");
+                println!("|---|--:|--:|--:|--:|--:|--:|--:|");
+                let mut scenarios = Vec::new();
+                for online in [100, 500] {
+                    for (name, basis, pull) in [
+                        ("team average (today)", RatingBasis::Team, 0.0),
+                        ("own rating", RatingBasis::Player, 0.0),
+                        ("team average, 0.2% back", RatingBasis::Team, 0.002),
+                        ("team average, 0.5% back", RatingBasis::Team, 0.005),
+                        ("team average, 1% back", RatingBasis::Team, 0.01),
+                    ] {
+                        for hours in [100.0, 400.0, 1600.0] {
+                            let mut s = scenario(online, seed);
+                            s.hours = hours;
+                            s.warmup_hours = hours * 0.8;
+                            s.pull = pull;
+                            s.config.five_v_five_rating_basis = basis;
+                            scenarios.push((format!("{online} online, {name}"), s));
+                        }
+                    }
+                }
+                for (name, q) in run_all(scenarios, workers) {
+                    println!(
+                        "| {name} | {:.0} | {:.0} | {:.2} | {} s | {} s | {:.1}% | {:.0} |",
+                        q.games_per_player,
+                        q.rating_spread,
+                        q.correlation,
+                        q.wait_median,
+                        q.wait_p95,
+                        100.0 * q.win_bias,
+                        q.skill_range,
                     );
                 }
             }
