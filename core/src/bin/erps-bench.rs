@@ -310,6 +310,42 @@ async fn connects(clients: usize, each: usize) {
     );
 }
 
+/// Opens and closes connections at a steady pace, each for one login of the same few players.
+/// Prints the memory every minute: what grows is what a closed connection leaves behind.
+/// Windows keeps a closed port for two minutes, so stay well below 100 per second.
+async fn churn(per_second: usize, seconds: u64) {
+    let target = Target::serve(ErpsConfig::default()).await;
+    let started = Instant::now();
+    let mut pace = tokio::time::interval(Duration::from_secs(1) / per_second as u32);
+    let mut open = tokio::task::JoinSet::new();
+    let (mut done, mut minute) = (0, 1);
+    while started.elapsed() < Duration::from_secs(seconds) {
+        pace.tick().await;
+        let (to, player) = (target.clone(), done % 100);
+        open.spawn(async move {
+            let request = pb::ConnectRequest {
+                api: api(),
+                auth_token: format!("churn-{player}"),
+            };
+            to.rpc().await.open_session(request).await.unwrap();
+        });
+        done += 1;
+        while let Some(result) = open.try_join_next() {
+            result.unwrap();
+        }
+        if started.elapsed() >= Duration::from_secs(60 * minute) {
+            println!(
+                "churn {} {:>3}min connections={done} open={} memory={:.1}MB",
+                target.kind(),
+                minute,
+                open.len(),
+                rss_mb()
+            );
+            minute += 1;
+        }
+    }
+}
+
 /// Lets `total` new players come in ten waves, queue, block somebody and leave for good.
 /// Prints the memory with a wave online and after the server forgot it: what stays is what an
 /// account costs. A hundred players share a connection, or the ports of the machine run out.
@@ -841,13 +877,14 @@ fn main() -> anyhow::Result<()> {
             Some("burst1") => burst(number(1)?, QueueMode::OneVsOne, limit).await,
             Some("loopback") => loopback(number(1)?, number(2)?, number(3)?).await,
             Some("connects") => connects(number(1)?, number(2)?).await,
+            Some("churn") => churn(number(1)?, number(2)? as u64).await,
             #[cfg(feature = "accounts")]
             Some("accounts") => accounts::run(number(1)? as u64).await?,
             Some("newcomers") => newcomers(number(1)?).await,
             Some("rounds") => rounds(number(1)?),
             Some("soak") => soak(number(1)?, number(2)? as u64).await,
             _ => anyhow::bail!(
-                "Usage: erps-bench burst5 <players> | burst1 <players> | loopback <queued> <clients> <requests> | connects <clients> <each> | newcomers <players> | rounds <players> | accounts <seconds> (with --features accounts) | soak <players> <seconds>"
+                "Usage: erps-bench burst5 <players> | burst1 <players> | loopback <queued> <clients> <requests> | connects <clients> <each> | churn <per second> <seconds> | newcomers <players> | rounds <players> | accounts <seconds> (with --features accounts) | soak <players> <seconds>"
             ),
         }
         Ok(())

@@ -2,6 +2,14 @@
 use std::net::IpAddr;
 use tonic::metadata::MetadataMap;
 
+/// This computer or its local network.
+pub fn is_near(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => address.is_loopback() || address.is_private(),
+        IpAddr::V6(address) => address.is_loopback(),
+    }
+}
+
 /// Address ranges whose word is taken for the address of a client. Empty by default: any
 /// client can write any header.
 #[derive(Clone, Debug, Default)]

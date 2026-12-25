@@ -1462,6 +1462,10 @@ async fn serve_all(
             "plaintext ERPS is only allowed on loopback with allow_development_plaintext=true"
         );
     }
+    let lan_test = config.lan_test;
+    if lan_test && !crate::origin::is_near(addr.ip()) {
+        anyhow::bail!("lan_test only listens on an address of this computer or its local network");
+    }
     #[cfg(feature = "accounts")]
     let proxies = config.proxies()?;
     let drain_mode = config.drain_mode;
@@ -1537,7 +1541,18 @@ async fn serve_all(
         .add_service(admin);
     #[cfg(feature = "accounts")]
     let server = server.add_optional_service(accounts);
-    let server = server.serve_with_shutdown(addr, wrapped_shutdown);
+    let incoming = tonic::transport::server::TcpIncoming::new(addr, true, None)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    tracing::info!(%addr, "listening");
+    // A router may lead strangers here. A connection that failed is for the server to handle.
+    let incoming = tokio_stream::StreamExt::filter(incoming, move |connection| {
+        let near = |stream: &tokio::net::TcpStream| {
+            let peer = stream.peer_addr();
+            peer.is_ok_and(|peer| crate::origin::is_near(peer.ip()))
+        };
+        !lan_test || connection.as_ref().map_or(true, near)
+    });
+    let server = server.serve_with_incoming_shutdown(incoming, wrapped_shutdown);
     tokio::select! {result=server=>result?,_=async{let _=drain_rx.await;tokio::time::sleep(grace).await;}=>anyhow::bail!("bounded graceful shutdown deadline exceeded")}
     Ok(())
 }

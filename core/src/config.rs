@@ -33,6 +33,9 @@ pub struct ErpsConfig {
     pub unhealthy_after_missed: u32,
     pub lost_after_seconds: u64,
     pub allow_development_plaintext: bool,
+    /// A test server for the local network, see `erps-server --lan-test`: encrypted, but mails
+    /// may be written to a file. Refuses to listen on or to answer any other address.
+    pub lan_test: bool,
     pub drain_mode: bool,
     pub graceful_shutdown_seconds: u64,
     pub tls_certificate_path: Option<String>,
@@ -128,6 +131,7 @@ impl Default for ErpsConfig {
             unhealthy_after_missed: 3,
             lost_after_seconds: 10,
             allow_development_plaintext: false,
+            lan_test: false,
             drain_mode: false,
             graceful_shutdown_seconds: 10,
             tls_certificate_path: None,
@@ -188,6 +192,8 @@ pub enum ConfigError {
     PasswordCost,
     #[error("trusted_proxies holds something that is no address or range, or proxy_header is no header name")]
     Proxies,
+    #[error("lan_test needs encryption and no proxies")]
+    LanTest,
     #[error("TLS certificate and private key must be configured together")]
     TlsPair,
 }
@@ -272,7 +278,8 @@ impl ErpsConfig {
         }
         let development = self.allow_development_plaintext && self.tls_certificate_path.is_none();
         if !development
-            && (self.player_auth == PlayerAuth::Device || self.mail_outbox_path.is_some())
+            && (self.player_auth == PlayerAuth::Device
+                || self.mail_outbox_path.is_some() && !self.lan_test)
         {
             return Err(ConfigError::DevelopmentOnly);
         }
@@ -285,6 +292,12 @@ impl ErpsConfig {
             return Err(ConfigError::PasswordCost);
         }
         self.proxies()?;
+        // Behind a proxy everybody seems to be near.
+        if self.lan_test
+            && (self.tls_certificate_path.is_none() || !self.trusted_proxies.is_empty())
+        {
+            return Err(ConfigError::LanTest);
+        }
         if self.tls_certificate_path.is_some() != self.tls_private_key_path.is_some() {
             return Err(ConfigError::TlsPair);
         }
@@ -376,10 +389,12 @@ mod tests {
         assert_eq!(config.player_auth, PlayerAuth::Account);
         assert!(config.tls_certificate_path.is_some());
         assert!(config.tls_private_key_path.is_some());
-        assert_eq!(config.server_classes.len(), 3);
+        // The match agent reports exactly this, and other costs would be refused.
+        let agent = &config.server_classes["match_agent"];
+        assert_eq!(agent.mode_costs, BTreeMap::from([("5v5".to_owned(), 1)]));
         for policy in config.server_classes.values() {
             assert!((1..=100).contains(&policy.max_instances));
-            assert_eq!(policy.mode_costs.len(), 3);
+            assert!(policy.mode_costs.contains_key("5v5"));
             assert!(policy.mode_costs.values().all(|cost| *cost > 0));
         }
     }
@@ -423,6 +438,29 @@ mod tests {
             c.validate(),
             Err(ConfigError::ServerCapacity { .. })
         ));
+    }
+    #[test]
+    fn only_a_test_server_for_the_local_network_writes_mails_to_a_file_when_encrypted() {
+        let mut c = ErpsConfig {
+            tls_certificate_path: Some("c".into()),
+            tls_private_key_path: Some("k".into()),
+            mail_outbox_path: Some("mail".into()),
+            ..Default::default()
+        };
+        assert_eq!(c.validate(), Err(ConfigError::DevelopmentOnly));
+        c.lan_test = true;
+        assert_eq!(c.validate(), Ok(()));
+        c.player_auth = PlayerAuth::Device;
+        assert_eq!(c.validate(), Err(ConfigError::DevelopmentOnly));
+        c.player_auth = PlayerAuth::Development;
+        c.trusted_proxies = vec!["10.0.0.5".into()];
+        assert_eq!(c.validate(), Err(ConfigError::LanTest));
+        let plain = ErpsConfig {
+            lan_test: true,
+            allow_development_plaintext: true,
+            ..Default::default()
+        };
+        assert_eq!(plain.validate(), Err(ConfigError::LanTest));
     }
     #[test]
     fn tls_pair_is_atomic() {

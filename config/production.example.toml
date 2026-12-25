@@ -39,6 +39,14 @@ proxy_header = "x-forwarded-for"
 
 # These are trusted ceilings. A registering game server may report lower
 # capacity/max_instances, but cannot raise them or change the approved costs.
+# What omoba-match-agent reports: --class match_agent.
+[server_classes.match_agent]
+capacity_limit = 20
+max_instances = 20
+
+[server_classes.match_agent.mode_costs]
+"5v5" = 1
+
 [server_classes.small]
 capacity_limit = 20
 max_instances = 4

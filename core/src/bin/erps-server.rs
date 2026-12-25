@@ -12,7 +12,7 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n       erps-server --new-key email|password CONFIG_PATH\n\n--new-key puts a new key into the accounts key file; it is used from the next start on.\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
+            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n       erps-server --new-key email|password CONFIG_PATH\n       erps-server --lan-test FOLDER [lan|ADDRESS][:PORT]\n\n--new-key puts a new key into the accounts key file; it is used from the next start on.\n--lan-test runs an encrypted server for this computer and its local network only. Certificates, accounts and mails are kept in the folder.\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
         );
         return Ok(());
     }
@@ -24,6 +24,10 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "accounts")]
     if args.first().map(String::as_str) == Some("--new-key") {
         return new_key(&args[1..]);
+    }
+    #[cfg(feature = "accounts")]
+    if args.first().map(String::as_str) == Some("--lan-test") {
+        return lan_test(&args[1..]).await;
     }
     if args.len() > 1 {
         anyhow::bail!("expected at most one CONFIG_PATH; use --help for usage");
@@ -57,7 +61,10 @@ async fn main() -> anyhow::Result<()> {
         .transpose()?;
     if players.is_none() && config.player_auth == PlayerAuth::Account {
         #[cfg(feature = "accounts")]
-        return serve_accounts(address, config, servers, shutdown).await;
+        {
+            let servers = servers.map(|servers| Arc::new(servers) as _);
+            return serve_accounts(address, config, servers, shutdown).await;
+        }
         #[cfg(not(feature = "accounts"))]
         anyhow::bail!("player_auth = \"account\" needs a build with --features accounts");
     }
@@ -78,6 +85,30 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Says where the files are, never what is in them.
+#[cfg(feature = "accounts")]
+async fn lan_test(args: &[String]) -> anyhow::Result<()> {
+    let (folder, address) = match args {
+        [folder] => (folder, "lan"),
+        [folder, address] => (folder, address.as_str()),
+        _ => anyhow::bail!("expected: --lan-test FOLDER [lan|ADDRESS][:PORT]"),
+    };
+    let address = erps::lan::address(address)?;
+    let setup = erps::lan::setup(folder.as_ref(), *address.ip())?;
+    println!("ERPS test server for the local network: https://{address}");
+    println!("Root certificate for clients: {}", setup.root.display());
+    println!(
+        "Secret of the match hosts:    {}",
+        setup.host_secret.display()
+    );
+    println!("Class of the match hosts:     {}", erps::lan::HOST_CLASS);
+    println!("Mails with sign-up codes:     {}", setup.mails.display());
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let (config, hosts) = (setup.config, Arc::new(setup.hosts));
+    serve_accounts(address.into(), config, Some(hosts), shutdown).await
+}
 #[cfg(feature = "accounts")]
 fn new_key(args: &[String]) -> anyhow::Result<()> {
     use erps_accounts::keys::{Keys, Kind};
@@ -101,16 +132,16 @@ fn new_key(args: &[String]) -> anyhow::Result<()> {
 async fn serve_accounts(
     address: std::net::SocketAddr,
     config: erps::ErpsConfig,
-    servers: Option<StaticServerTokenValidator>,
+    servers: Option<Arc<dyn erps::grpc::ServerTokenValidator>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    use erps::grpc::{DevelopmentTokenValidator, ServerTokenValidator};
+    use erps::grpc::DevelopmentTokenValidator;
     use erps_accounts::{
         mail::{Mailer, Outbox},
         Accounts,
     };
-    let servers: Arc<dyn ServerTokenValidator> = match servers {
-        Some(servers) => Arc::new(servers),
+    let servers = match servers {
+        Some(servers) => servers,
         None if config.allow_development_plaintext && config.tls_certificate_path.is_none() => {
             Arc::new(DevelopmentTokenValidator)
         }

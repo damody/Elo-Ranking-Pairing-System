@@ -108,6 +108,8 @@ impl ConnectOptions {
         }
     }
 
+    /// For a server whose certificate was made by its owner. Only `ca_pem` is trusted then, not
+    /// the system's list, which cannot be found on Android at all.
     pub fn tls_with_ca(
         endpoint: impl Into<String>,
         auth_token: impl Into<String>,
@@ -624,13 +626,12 @@ async fn channel(options: &ConnectOptions) -> Result<Channel, Error> {
     Ok(endpoint.connect().await?)
 }
 fn tls_config(domain: &str, ca_pem: Option<&[u8]>) -> ClientTlsConfig {
-    let config = ClientTlsConfig::new()
-        .with_enabled_roots()
-        .domain_name(domain.to_owned());
-    match ca_pem {
+    let config = ClientTlsConfig::new();
+    let config = match ca_pem {
         Some(pem) => config.ca_certificate(Certificate::from_pem(pem)),
-        None => config,
-    }
+        None => config.with_enabled_roots(),
+    };
+    config.domain_name(domain.to_owned())
 }
 fn api() -> pb::ApiVersion {
     pb::ApiVersion {

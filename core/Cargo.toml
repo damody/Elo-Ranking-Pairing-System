@@ -39,6 +39,7 @@ parking_lot.workspace = true
 opentelemetry = { workspace = true, optional = true }
 rand.workspace = true
 rayon.workspace = true
+rcgen = { version = "0.13", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 specs = { path = "../../specs", features = ["derive", "parallel", "serde"] }
@@ -58,6 +59,10 @@ uuid.workspace = true
 name = "accounts"
 required-features = ["accounts"]
 
+[[test]]
+name = "lan"
+required-features = ["accounts"]
+
 [dev-dependencies]
 proptest.workspace = true
 rcgen = "0.13"
@@ -67,7 +72,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 [features]
 default = []
-accounts = ["dep:erps-accounts", "log"]
+accounts = ["dep:erps-accounts", "dep:rcgen", "log"]
 # Warnings and errors on the standard error output.
 log = ["dep:tracing-subscriber"]
 otel = ["dep:opentelemetry"]

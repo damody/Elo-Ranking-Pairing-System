@@ -8,6 +8,8 @@ pub mod config;
 pub mod credit;
 pub mod grpc;
 pub mod id;
+#[cfg(feature = "accounts")]
+pub mod lan;
 pub mod load_test;
 pub mod matching;
 pub mod metrics;
