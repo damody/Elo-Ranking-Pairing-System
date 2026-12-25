@@ -17,6 +17,8 @@ pub trait Players: Send + Sync + 'static {
     /// Deletes everything known about a player, or refuses while they are in a match. When it
     /// returns, that is stored, and the player cannot connect before `admit`.
     async fn forget(&self, player: Uuid) -> Result<(), Status>;
+    /// Everything stored about a player.
+    async fn play(&self, player: Uuid) -> Result<crate::export::Play, Status>;
     /// The deletion is over, successful or not.
     async fn admit(&self, player: Uuid);
 }
@@ -186,6 +188,51 @@ impl AccountService for AccountGrpc {
             Ok(Response::new(pb::AccountResult {}))
         })
         .await
+    }
+    async fn request_email_change(
+        &self,
+        request: Request<pb::EmailChangeCodeRequest>,
+    ) -> Result<Response<pb::CodeResponse>, Status> {
+        let source = self.source(&request);
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        self.accounts
+            .request_email_change(&r.login_token, &r.password, &r.new_email, source)
+            .await?;
+        Ok(Response::new(pb::CodeResponse {
+            expires_in_seconds: (crate::CODE_LIFETIME_MS / 1000) as u32,
+        }))
+    }
+    async fn change_email(
+        &self,
+        request: Request<pb::EmailChangeRequest>,
+    ) -> Result<Response<pb::AccountResult>, Status> {
+        let source = self.source(&request);
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        let accounts = self.accounts.clone();
+        // Or the old address might not hear of it.
+        finish(async move {
+            accounts
+                .change_email(&r.login_token, &r.new_email, &r.code, source)
+                .await?;
+            Ok(Response::new(pb::AccountResult {}))
+        })
+        .await
+    }
+    async fn export_data(
+        &self,
+        request: Request<pb::ExportRequest>,
+    ) -> Result<Response<pb::ExportResponse>, Status> {
+        let source = self.source(&request);
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        let play = async |player| self.players.play(player).await;
+        let document = self
+            .accounts
+            .export(&r.login_token, &r.password, source, play)
+            .await?;
+        Ok(Response::new(pb::ExportResponse { document }))
     }
     async fn delete_account(
         &self,

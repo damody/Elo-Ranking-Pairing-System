@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod email;
+pub mod export;
 pub mod grpc;
 pub mod keys;
 pub mod limits;
@@ -209,10 +210,14 @@ pub struct Accounts {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+fn for_player(id: &str, player: Uuid) -> String {
+    format!("{id}|{player}")
+}
 fn about(purpose: Purpose) -> &'static str {
     match purpose {
         Purpose::Register => "register",
         Purpose::ResetPassword => "reset",
+        Purpose::ChangeEmail => "change",
     }
 }
 
@@ -348,6 +353,16 @@ impl Accounts {
         source: Option<IpAddr>,
     ) -> Result<(), Error> {
         let email = Email::parse(email).ok_or(Error::Email)?;
+        self.send_code(email, purpose, None, source).await
+    }
+    /// With a player, the code is only good for them.
+    async fn send_code(
+        &self,
+        email: Email,
+        purpose: Purpose,
+        player: Option<Uuid>,
+        source: Option<IpAddr>,
+    ) -> Result<(), Error> {
         let mailer = self.mailer.clone().ok_or(Error::NoMail)?;
         let id = self.keys.email(&email);
         // Aliases of one mailbox share its allowance.
@@ -362,17 +377,19 @@ impl Accounts {
         ])?;
         let known = {
             let ids = self.keys.emails(&email);
-            self.stored(move |vault| Ok(vault.store.by_email(&ids).is_some()))
+            self.stored(move |vault| Ok(vault.store.by_email(&ids).map(|a| a.player)))
                 .await?
         };
-        if purpose == Purpose::ResetPassword && !known {
+        let taken = known.is_some() && known != player;
+        if purpose == Purpose::ResetPassword && !taken {
             // Nothing to tell a stranger whose address somebody typed.
             return Ok(());
         }
         // Counted only for mails that are sent, or unknown addresses would use it up.
         let everybody = Rule::new("mail-everybody", self.mails_per_day, DAY);
         self.take(&[(everybody, &[kind])])?;
-        let mail = if purpose == Purpose::Register && known {
+        let id = player.map_or(id.clone(), |player| for_player(&id, player));
+        let mail = if purpose != Purpose::ResetPassword && taken {
             Mail::AlreadyRegistered
         } else {
             Mail::code(purpose, self.code(id, purpose)?)
@@ -612,6 +629,9 @@ impl Accounts {
     /// Stores which logins were used lately. Call it now and then; a crash before it only
     /// makes a login end up to a day early.
     pub fn flush(&self) {
+        if let Some(mailer) = &self.mailer {
+            mailer.tidy();
+        }
         let mut vault = lock(&self.vault);
         let used = {
             let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
@@ -689,6 +709,95 @@ impl Accounts {
         })
         .await
     }
+    /// Sends a code to an address the player wants to use from now on. The answer does not tell
+    /// whether that already has an account.
+    pub async fn request_email_change(
+        &self,
+        token: &str,
+        password: &str,
+        new: &str,
+        source: Option<IpAddr>,
+    ) -> Result<(), Error> {
+        let email = Email::parse(new).ok_or(Error::Email)?;
+        let player = self.confirm(token, password, source).await?.player;
+        password::check(password, &email)?;
+        self.send_code(email, Purpose::ChangeEmail, Some(player), source)
+            .await
+    }
+    /// Player, password and logins stay the same. The old address gets a letter.
+    pub async fn change_email(
+        &self,
+        token: &str,
+        new: &str,
+        code: &str,
+        source: Option<IpAddr>,
+    ) -> Result<(), Error> {
+        let email = Email::parse(new).ok_or(Error::Email)?;
+        let player = self.player(token)?;
+        let (id, source) = (self.keys.email(&email), limits::source(source));
+        self.redeem(&for_player(&id, player), Purpose::ChangeEmail, code, &source)?;
+        let (ids, current) = (self.keys.emails(&email), id.clone());
+        let address = Some(self.sealed(&email)?);
+        let before = self
+            .stored(move |vault| {
+                if vault.store.by_email(&ids).is_some_and(|a| a.player != player) {
+                    return Err(Error::WrongCode);
+                }
+                let before = vault.store.by_player(player).cloned();
+                let before = before.ok_or(Error::LoginExpired)?;
+                let mut account = before.clone();
+                account.email = current;
+                account.address = address;
+                vault.put(account, true)?;
+                vault.store.drop_history();
+                Ok(before)
+            })
+            .await?;
+        // They logged in from here before, only under the other address.
+        lock(&self.limits).note(rules::LOGGED_IN_HERE, &[&id, &source], self.now());
+        let old = before
+            .address
+            .and_then(|sealed| self.keys.unseal(&sealed, &before.email));
+        if let (Some(mailer), Some(old)) = (&self.mailer, old) {
+            if old.as_str() != email.as_str() {
+                mailer.send(old, mail::Mail::EmailChanged);
+            }
+        }
+        Ok(())
+    }
+    /// Everything stored about a player, as a document for them. `play` gets what the
+    /// matchmaking knows.
+    pub async fn export<E: From<Error>>(
+        &self,
+        token: &str,
+        password: &str,
+        source: Option<IpAddr>,
+        play: impl AsyncFnOnce(Uuid) -> Result<export::Play, E>,
+    ) -> Result<String, E> {
+        let account = self.confirm(token, password, source).await?;
+        let sealed = account.address.as_deref();
+        let email = sealed.and_then(|sealed| self.keys.unseal(sealed, &account.email));
+        let now = self.now();
+        let document = export::Document {
+            notes: export::NOTES,
+            made: export::time(now),
+            player: account.player.to_string(),
+            email: email.map(|email| email.as_str().to_owned()),
+            created: export::date(account.created_day),
+            logins: account
+                .logins
+                .iter()
+                .filter(|login| login.alive(now))
+                .map(|login| export::Device {
+                    since: export::time(login.created_ms),
+                    used: export::time(login.used_ms),
+                })
+                .collect(),
+            play: play(account.player).await?,
+        };
+        let text = serde_json::to_string_pretty(&document).map_err(|_| Error::Storage)?;
+        Ok(text + "\n")
+    }
     /// Ends this login or all of the account's. An unknown token is already logged out.
     pub async fn logout(&self, token: &str, everywhere: bool) -> Result<Option<Uuid>, Error> {
         let token = keys::fingerprint(token);
@@ -719,15 +828,21 @@ impl Accounts {
     ) -> Result<Uuid, Error> {
         Ok(self.confirm(token, password, source).await?.player)
     }
-    /// Removes the account for good, also from the history in the file.
+    /// Removes the account for good, also from the history in the file and from copies of
+    /// mails.
     pub async fn delete(&self, player: Uuid) -> Result<(), Error> {
+        let email = self.address(player).await?;
         self.stored(move |vault| {
             let mut index = vault.index.write().unwrap_or_else(PoisonError::into_inner);
             index.logins.retain(|_, (owner, _)| *owner != player);
             drop(index);
             vault.store.delete(player)
         })
-        .await
+        .await?;
+        if let (Some(mailer), Some(email)) = (&self.mailer, email) {
+            mailer.forget(&email);
+        }
+        Ok(())
     }
 }
 impl Drop for Accounts {

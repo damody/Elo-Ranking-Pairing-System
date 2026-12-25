@@ -345,6 +345,16 @@ async fn logs_and_files_never_show_an_address_password_code_or_token() {
         .await
         .unwrap();
     assert!(accounts.delete_account(&third.token, wrong).await.is_err());
+    accounts
+        .request_email_change(&third.token, new, "scanned.third@example.com")
+        .await
+        .unwrap();
+    let changed = self::code(folder.path(), "scanned.third@example.com");
+    accounts
+        .change_email(&third.token, "scanned.third@example.com", &changed)
+        .await
+        .unwrap();
+    accounts.export_data(&third.token, new).await.unwrap();
     accounts.logout(&third.token, true).await.unwrap();
     // A disk that fails is what gets logged most.
     std::fs::remove_file(folder.path().join("mail.txt")).unwrap();
@@ -369,10 +379,12 @@ async fn logs_and_files_never_show_an_address_password_code_or_token() {
     let secrets = [
         "scanned.player",
         "scanned.other",
+        "scanned.third",
         password,
         new,
         wrong,
         &code,
+        &changed,
         &first.token,
         &second.token,
         &third.token,
@@ -382,6 +394,47 @@ async fn logs_and_files_never_show_an_address_password_code_or_token() {
             assert!(!text.contains(secret), "{name} shows secret number {index}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_player_gets_everything_stored_about_them_and_nobody_else_does() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = start(folder.path());
+    let login = join(&server, folder.path(), "player@example.com").await;
+    let other = join(&server, folder.path(), "other@example.com").await;
+    let mut client = Client::connect(server.options(&login.token)).await.unwrap();
+    Client::connect(server.options(&other.token)).await.unwrap();
+    client
+        .block_player(&other.player_id, "昨天那場")
+        .await
+        .unwrap();
+    let mut accounts = server.accounts().await;
+    let guess = accounts.export_data(&login.token, "wrong password").await;
+    assert_eq!(refusal(guess), Refusal::WrongPassword);
+    let guess = accounts.export_data("no login", GOOD).await;
+    assert_eq!(refusal(guess), Refusal::LoginExpired);
+    let text = accounts.export_data(&login.token, GOOD).await.unwrap();
+    let all: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(all["信箱"], "player@example.com");
+    assert_eq!(all["玩家編號"], login.player_id.as_str());
+    assert_eq!(all["登入中的裝置"].as_array().unwrap().len(), 1);
+    assert_eq!(all["評分"][1]["模式"], "5v5");
+    assert_eq!(all["評分"][1]["分數"], 1000);
+    assert_eq!(all["信用分"], 100);
+    let blocked = &all["封鎖名單"][0];
+    assert_eq!(blocked["玩家編號"], other.player_id.as_str());
+    assert_eq!(blocked["你寫的說明"], "昨天那場");
+    let today = all["帳號建立日期"].as_str().unwrap();
+    assert!(all["產生時間"].as_str().unwrap().starts_with(today));
+    for secret in [login.token.as_str(), "argon2", "other@example.com"] {
+        assert!(!text.contains(secret));
+    }
+    // Deleting the account also clears the letters to it.
+    let letters = || std::fs::read_to_string(folder.path().join("mail.txt")).unwrap_or_default();
+    assert!(letters().contains("player@example.com"));
+    accounts.delete_account(&login.token, GOOD).await.unwrap();
+    assert!(!letters().contains("player@example.com"));
+    assert!(letters().contains("other@example.com"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

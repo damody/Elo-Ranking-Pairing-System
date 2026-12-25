@@ -100,6 +100,12 @@ impl Store {
         self.damaged = true; // Written again before anything else if this fails.
         self.rewrite().map_err(failed)
     }
+    /// Takes what was replaced out of the file now instead of some day. The accounts
+    /// themselves are already stored, so a failure is only tried again with the next change.
+    pub fn drop_history(&mut self) {
+        self.damaged = true;
+        let _ = self.rewrite().map_err(failed);
+    }
     fn apply(&mut self, account: Account) {
         self.remove(account.player);
         let player = account.player;

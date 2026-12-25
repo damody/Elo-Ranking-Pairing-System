@@ -21,6 +21,7 @@ macro_rules! secret {
 secret! {
     CodeRequest NewPasswordRequest LoginRequest LoginResponse
     ChangePasswordRequest LogoutRequest DeleteAccountRequest
+    EmailChangeCodeRequest EmailChangeRequest ExportRequest ExportResponse
     ConnectRequest ConnectResponse MutationMeta StateRequest WatchEventsRequest
     InviteResponse JoinPartyRequest PlayerAccess LaunchResult
 }

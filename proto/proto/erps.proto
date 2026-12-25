@@ -126,6 +126,12 @@ message ChangePasswordRequest { ApiVersion api = 1; string login_token = 2; stri
 message LogoutRequest { ApiVersion api = 1; string login_token = 2; bool everywhere = 3; }
 message DeleteAccountRequest { ApiVersion api = 1; string login_token = 2; string password = 3; }
 message AccountResult {}
+// The code goes to the new address. The same answer whether or not that already has an account.
+message EmailChangeCodeRequest { ApiVersion api = 1; string login_token = 2; string password = 3; string new_email = 4; }
+message EmailChangeRequest { ApiVersion api = 1; string login_token = 2; string new_email = 3; string code = 4; }
+message ExportRequest { ApiVersion api = 1; string login_token = 2; string password = 3; }
+// UTF-8 JSON for the player to keep as a file.
+message ExportResponse { string document = 1; }
 
 service AccountService {
   rpc RequestCode(CodeRequest) returns (CodeResponse);
@@ -135,4 +141,7 @@ service AccountService {
   rpc ChangePassword(ChangePasswordRequest) returns (LoginResponse);
   rpc Logout(LogoutRequest) returns (AccountResult);
   rpc DeleteAccount(DeleteAccountRequest) returns (AccountResult);
+  rpc RequestEmailChange(EmailChangeCodeRequest) returns (CodeResponse);
+  rpc ChangeEmail(EmailChangeRequest) returns (AccountResult);
+  rpc ExportData(ExportRequest) returns (ExportResponse);
 }

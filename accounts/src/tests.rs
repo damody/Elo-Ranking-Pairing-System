@@ -76,7 +76,7 @@ impl World {
     /// The code in the last letter.
     fn code(&self) -> String {
         match self.letters.0.lock().unwrap().last() {
-            Some((_, Mail::RegisterCode(code) | Mail::ResetCode(code))) => code.clone(),
+            Some((_, Mail::RegisterCode(code) | Mail::ResetCode(code) | Mail::ChangeCode(code))) => code.clone(),
             _ => panic!("no code was sent"),
         }
     }
@@ -554,6 +554,78 @@ async fn a_new_password_ends_every_other_login() {
         .confirm_deletion(&fourth.token, GOOD, from(1))
         .await;
     assert!(matches!(error(last), Error::TooMany { .. }));
+}
+#[tokio::test]
+async fn a_new_address_is_proven_and_replaces_the_old_one() {
+    const LATER: &str = "later@example.com";
+    let mut world = World::new();
+    let login = world.join(EMAIL).await;
+    let other = world.join("other@example.com").await;
+    let first_file = world.file();
+    let sealed = first_file.split_once("\"address\":\"").unwrap().1;
+    let sealed = sealed.split('"').next().unwrap().to_owned();
+    let ask = async |world: &World, token: &str, password: &str, new: &str| {
+        world.wait(MINUTE);
+        let accounts = &world.accounts;
+        accounts
+            .request_email_change(token, password, new, from(1))
+            .await
+    };
+    let change = async |world: &World, token: &str, new: &str, code: &str| {
+        world.accounts.change_email(token, new, code, from(1)).await
+    };
+    // A stolen login alone is not enough.
+    let guess = ask(&world, &login.token, NEW, LATER).await;
+    assert_eq!(error(guess), Error::WrongPassword);
+    let nonsense = ask(&world, &login.token, GOOD, "nonsense").await;
+    assert_eq!(error(nonsense), Error::Email);
+
+    ask(&world, &login.token, GOOD, LATER).await.unwrap();
+    let code = world.code();
+    assert_eq!(world.letters.0.lock().unwrap().last().unwrap().0, LATER);
+    // The code belongs to this player, this address and this purpose.
+    for (token, new) in [(&other.token, LATER), (&login.token, "else@example.com")] {
+        let wrong = change(&world, token, new, &code).await;
+        assert_eq!(error(wrong), Error::WrongCode);
+    }
+    let wrong = world.accounts.register(LATER, &code, GOOD, from(1)).await;
+    assert_eq!(error(wrong), Error::WrongCode);
+    change(&world, &login.token, LATER, &code).await.unwrap();
+    assert_eq!(world.accounts.player(&login.token), Ok(login.player));
+    {
+        let letters = world.letters.0.lock().unwrap();
+        let (to, mail) = letters.last().unwrap();
+        assert!(to == EMAIL && matches!(mail, Mail::EmailChanged));
+    }
+    // Nothing of the old address stays in the file.
+    assert!(!world.file().contains(&sealed));
+    let again = change(&world, &login.token, LATER, &code).await;
+    assert_eq!(error(again), Error::WrongCode, "a code is for one use");
+    world.restart();
+    let old = world.accounts.login(EMAIL, GOOD, from(1)).await;
+    assert_eq!(error(old), Error::WrongLogin);
+    let new = world.accounts.login(LATER, GOOD, from(1)).await;
+    assert_eq!(new.ok().unwrap().player, login.player);
+    let address = world.accounts.address(login.player).await.unwrap();
+    assert_eq!(address.unwrap().as_str(), LATER);
+    assert_ne!(world.join(EMAIL).await.player, login.player, "free again");
+
+    // An address with an account: the answer is the same, only the letter tells.
+    ask(&world, &login.token, GOOD, "other@example.com")
+        .await
+        .unwrap();
+    assert!(matches!(
+        world.letters.0.lock().unwrap().last(),
+        Some((_, Mail::AlreadyRegistered))
+    ));
+    // Somebody signs up with the address while the code is on its way.
+    ask(&world, &login.token, GOOD, "third@example.com")
+        .await
+        .unwrap();
+    let code = world.code();
+    world.join("third@example.com").await;
+    let late = change(&world, &login.token, "third@example.com", &code).await;
+    assert_eq!(error(late), Error::WrongCode);
 }
 #[tokio::test]
 async fn logins_end_by_themselves() {

@@ -170,6 +170,50 @@ impl AccountClient {
         self.rpc.logout(request).await?;
         Ok(())
     }
+    /// Asks for a code sent to the new address; returns for how many seconds it will be good.
+    /// If that address already has an account it gets a letter saying so instead, which the
+    /// answer does not tell.
+    pub async fn request_email_change(
+        &mut self,
+        token: &str,
+        password: &str,
+        new_email: &str,
+    ) -> Result<u32, Error> {
+        let request = pb::EmailChangeCodeRequest {
+            api: Some(api()),
+            login_token: token.into(),
+            password: password.into(),
+            new_email: new_email.into(),
+        };
+        let response = self.rpc.request_email_change(request).await?.into_inner();
+        Ok(response.expires_in_seconds)
+    }
+    /// Player, ratings, password and logins stay the same. The old address is told.
+    pub async fn change_email(
+        &mut self,
+        token: &str,
+        new_email: &str,
+        code: &str,
+    ) -> Result<(), Error> {
+        let request = pb::EmailChangeRequest {
+            api: Some(api()),
+            login_token: token.into(),
+            new_email: new_email.into(),
+            code: code.into(),
+        };
+        self.rpc.change_email(request).await?;
+        Ok(())
+    }
+    /// Everything the server stores of the player, as JSON text to save as a file. It holds
+    /// the email address.
+    pub async fn export_data(&mut self, token: &str, password: &str) -> Result<String, Error> {
+        let request = pb::ExportRequest {
+            api: Some(api()),
+            login_token: token.into(),
+            password: password.into(),
+        };
+        Ok(self.rpc.export_data(request).await?.into_inner().document)
+    }
     /// Deletes account, ratings and block list for good.
     pub async fn delete_account(&mut self, token: &str, password: &str) -> Result<(), Error> {
         let request = pb::DeleteAccountRequest {

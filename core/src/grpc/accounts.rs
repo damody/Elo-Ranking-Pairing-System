@@ -1,7 +1,8 @@
 //! Accounts with email address and password in front of the matchmaking.
 use super::{CoreHandle, TokenValidator};
-use crate::id::PlayerId;
+use crate::{components::QueueMode, id::PlayerId};
 use erps_accounts::{
+    export::{self, Play},
     grpc::{Players, REASON},
     Accounts,
 };
@@ -41,6 +42,38 @@ impl Players for CoreHandle {
             tokio::time::sleep(STORED_CHECK).await;
         }
         Err(Status::unavailable("the deletion could not be stored"))
+    }
+    async fn play(&self, player: Uuid) -> Result<Play, Status> {
+        // Every step is stored before the next one, so this is up to date.
+        let profile = self.profiles.load(PlayerId::from_uuid(player)).await;
+        let profile = profile.map_err(|_| Status::unavailable("the profile could not be read"))?;
+        let mode = |(mode, name)| export::Mode {
+            name,
+            rating: profile.ratings.get(&mode).copied().unwrap_or(1000),
+            completed: profile.completed_matches.get(&mode).copied().unwrap_or(0),
+        };
+        let until = profile.credit_suspended_until_ms;
+        Ok(Play {
+            modes: [
+                (QueueMode::OneVsOne, "1v1"),
+                (QueueMode::FiveVsFive, "5v5"),
+                (QueueMode::FreeForAll, "自由混戰"),
+            ]
+            .map(mode)
+            .into(),
+            credit: profile.credit,
+            violations: profile.recent_credit_violations,
+            completed_since_violation: profile.completed_since_credit_recovery,
+            suspended_until: (until > 0).then(|| export::time(until)),
+            blocked: profile
+                .blocked
+                .iter()
+                .map(|blocked| export::Blocked {
+                    player: blocked.player.to_string(),
+                    label: blocked.label.clone(),
+                })
+                .collect(),
+        })
     }
     async fn admit(&self, player: Uuid) {
         let player = PlayerId::from_uuid(player);
