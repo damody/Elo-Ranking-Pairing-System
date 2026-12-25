@@ -310,6 +310,97 @@ async fn connects(clients: usize, each: usize) {
     );
 }
 
+/// Lets `total` new players come in ten waves, queue, block somebody and leave for good.
+/// Prints the memory with a wave online and after the server forgot it: what stays is what an
+/// account costs. A hundred players share a connection, or the ports of the machine run out.
+async fn newcomers(total: usize) {
+    let path = std::env::temp_dir().join(format!("erps-newcomers-{}.jsonl", std::process::id()));
+    let target = Target::serve(ErpsConfig {
+        state_path: Some(path.display().to_string()),
+        session_idle_seconds: 5,
+        disconnect_grace_seconds: 2,
+        ..Default::default()
+    })
+    .await;
+    const SHARE: usize = 100;
+    let wave = total / 10;
+    let empty = rss_mb();
+    let mut first = None;
+    for part in 0..10 {
+        let mut groups = Vec::new();
+        for group in 0..wave / SHARE {
+            let target = target.clone();
+            groups.push(tokio::spawn(async move {
+                let mut rpc = target.rpc().await;
+                let (mut last, mut streams) = (None::<String>, Vec::new());
+                for index in 0..SHARE {
+                    let session = rpc
+                        .open_session(pb::ConnectRequest {
+                            api: api(),
+                            auth_token: format!("new-{part}-{group}-{index}"),
+                        })
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    let token = session.session_token;
+                    let meta = |request: &str| {
+                        Some(pb::MutationMeta {
+                            session_token: token.clone(),
+                            request_id: request.to_owned(),
+                            api: api(),
+                        })
+                    };
+                    let watch = pb::WatchEventsRequest {
+                        session_token: token.clone(),
+                        api: api(),
+                    };
+                    streams.push(rpc.watch_events(watch).await.unwrap().into_inner());
+                    let party = pb::CreatePartyRequest {
+                        meta: meta("party"),
+                        name: "New".into(),
+                    };
+                    let party = rpc.create_party(party).await.unwrap().into_inner();
+                    if let Some(other) = last.replace(session.player_id) {
+                        let block = pb::BlockRequest {
+                            meta: meta("block"),
+                            player_id: other,
+                            label: "somebody".into(),
+                            blocked: true,
+                            ..Default::default()
+                        };
+                        rpc.set_blocked(block).await.unwrap();
+                    }
+                    let queue = pb::EnqueueRequest {
+                        meta: meta("queue"),
+                        party_id: party.entity_id,
+                        revision: party.revision,
+                        mode: pb::QueueMode::FiveVFive as i32,
+                        allowed_regions: vec!["tw".into()],
+                        ..Default::default()
+                    };
+                    rpc.enqueue(queue).await.unwrap();
+                }
+                (rpc, streams)
+            }));
+        }
+        let mut online = Vec::new();
+        for group in groups {
+            online.push(group.await.unwrap());
+        }
+        let full = rss_mb();
+        drop(online);
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let (memory, players) = (rss_mb(), (part + 1) * wave);
+        let (before, then) = *first.get_or_insert((memory, players));
+        println!(
+            "newcomers {} accounts={players} empty={empty:.1}MB online={full:.1}MB gone={memory:.1}MB each_account={:.2}KB",
+            target.kind(),
+            (memory - before) * 1e3 / (players - then).max(1) as f64,
+        );
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 /// Request latency over a real loopback gRPC connection while `queued` players wait.
 async fn loopback(queued: usize, clients: usize, requests: usize) {
     let target = Target::serve(ErpsConfig::default()).await;
@@ -752,10 +843,11 @@ fn main() -> anyhow::Result<()> {
             Some("connects") => connects(number(1)?, number(2)?).await,
             #[cfg(feature = "accounts")]
             Some("accounts") => accounts::run(number(1)? as u64).await?,
+            Some("newcomers") => newcomers(number(1)?).await,
             Some("rounds") => rounds(number(1)?),
             Some("soak") => soak(number(1)?, number(2)? as u64).await,
             _ => anyhow::bail!(
-                "Usage: erps-bench burst5 <players> | burst1 <players> | loopback <queued> <clients> <requests> | connects <clients> <each> | rounds <players> | accounts <seconds> (with --features accounts) | soak <players> <seconds>"
+                "Usage: erps-bench burst5 <players> | burst1 <players> | loopback <queued> <clients> <requests> | connects <clients> <each> | newcomers <players> | rounds <players> | accounts <seconds> (with --features accounts) | soak <players> <seconds>"
             ),
         }
         Ok(())

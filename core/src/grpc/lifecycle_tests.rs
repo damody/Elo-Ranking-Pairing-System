@@ -15,7 +15,7 @@ struct Game {
     state: AuthorityState,
     clock: Clock,
     controls: BTreeMap<ServerId, mpsc::Receiver<Result<pb::ErpsControl, Status>>>,
-    events: BTreeMap<PlayerId, broadcast::Receiver<pb::ClientEvent>>,
+    events: BTreeMap<PlayerId, broadcast::Receiver<Arc<pb::ClientEvent>>>,
 }
 fn id(value: u128) -> uuid::Uuid {
     uuid::Uuid::from_u128(value)
@@ -172,7 +172,7 @@ impl Game {
     fn received(&mut self, number: usize) -> Vec<pb::client_event::Event> {
         let mut out = Vec::new();
         while let Ok(event) = self.events.get_mut(&player(number)).unwrap().try_recv() {
-            out.extend(event.event);
+            out.extend(event.event.clone());
         }
         out
     }

@@ -49,7 +49,7 @@ type RpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 struct DisconnectAwareEvents {
     first: VecDeque<pb::ClientEvent>,
-    inner: BroadcastStream<pb::ClientEvent>,
+    inner: BroadcastStream<Arc<pb::ClientEvent>>,
     core: CoreHandle,
     player: PlayerId,
     session_token: String,
@@ -61,7 +61,7 @@ impl Stream for DisconnectAwareEvents {
             return Poll::Ready(Some(Ok(event)));
         }
         match Pin::new(&mut self.inner).poll_next(cx) {
-            Poll::Ready(Some(Ok(event))) => Poll::Ready(Some(Ok(event))),
+            Poll::Ready(Some(Ok(event))) => Poll::Ready(Some(Ok(Arc::unwrap_or_clone(event)))),
             Poll::Ready(Some(Err(_))) => Poll::Ready(Some(Err(Status::resource_exhausted(
                 "event consumer fell behind; call GetState before reconnecting",
             )))),
@@ -2342,7 +2342,8 @@ mod tests {
                 Some(pb::client_event::Event::ProposalId(_))
             ));
             let cancelled = receiver.try_recv().unwrap();
-            let Some(pb::client_event::Event::ProposalCancelled(cancelled)) = cancelled.event
+            let Some(pb::client_event::Event::ProposalCancelled(cancelled)) =
+                cancelled.event.clone()
             else {
                 panic!("player must receive an explicit proposal cancellation");
             };
@@ -2357,7 +2358,7 @@ mod tests {
                 }
             );
             let update = receiver.try_recv().unwrap();
-            let Some(pb::client_event::Event::Party(party)) = update.event else {
+            let Some(pb::client_event::Event::Party(party)) = update.event.clone() else {
                 panic!("player must receive a party update after ready timeout");
             };
             assert_eq!(party.members[0].credit, if index == 0 { 100 } else { 95 });
@@ -2613,7 +2614,7 @@ mod tests {
                 Some(pb::client_event::Event::Matched(_))
             ));
             let update = receiver.try_recv().unwrap();
-            let Some(pb::client_event::Event::Party(party)) = update.event else {
+            let Some(pb::client_event::Event::Party(party)) = update.event.clone() else {
                 panic!("match completion must publish updated Elo and credit");
             };
             assert_eq!(party.state, "Idle");

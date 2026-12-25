@@ -80,7 +80,8 @@ pub(super) struct AuthorityState {
     pub(super) invites: InviteStore,
     pub(super) tickets: BTreeMap<PartyId, TicketRecord>,
     pub(super) request_cache: BTreeMap<PlayerId, VecDeque<(String, pb::OperationResult)>>,
-    pub(super) events: BTreeMap<PlayerId, broadcast::Sender<pb::ClientEvent>>,
+    /// Shared, because every place in a queue is allocated ahead and an event is large.
+    pub(super) events: BTreeMap<PlayerId, broadcast::Sender<Arc<pb::ClientEvent>>>,
     pub(super) registry: Registry,
     /// Servers that failed to start a match are left alone until this time.
     server_rest_until: BTreeMap<ServerId, u64>,
@@ -447,7 +448,7 @@ impl AuthorityState {
         player: PlayerId,
     ) -> (
         VecDeque<pb::ClientEvent>,
-        broadcast::Receiver<pb::ClientEvent>,
+        broadcast::Receiver<Arc<pb::ClientEvent>>,
     ) {
         *self.live_streams.entry(player).or_default() += 1;
         self.offline.remove(&player);
@@ -791,17 +792,19 @@ impl AuthorityState {
 
     // ---- views and events ---------------------------------------------------------------
 
-    pub(super) fn send(&self, player: PlayerId, event: pb::ClientEvent) {
+    pub(super) fn send(&self, player: PlayerId, event: impl Into<Arc<pb::ClientEvent>>) {
         if let Some(events) = self.events.get(&player) {
             self.metrics.event_queue_high.observe(events.len() as u64);
-            let _ = events.send(event);
+            let _ = events.send(event.into());
         }
     }
     pub(super) fn emit_party(&self, party_id: PartyId) {
         let Some(party) = self.parties.get(&party_id) else {
             return;
         };
-        let update = event(pb::client_event::Event::Party(self.party_view(party)));
+        let update = Arc::new(event(pb::client_event::Event::Party(
+            self.party_view(party),
+        )));
         for player in &party.members {
             self.send(*player, update.clone());
         }
