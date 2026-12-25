@@ -28,7 +28,11 @@ message WatchEventsRequest { string session_token = 1; ApiVersion api = 2; }
 message OperationResult { bool accepted = 1; string code = 2; string message = 3; string entity_id = 4; uint64 revision = 5; }
 message PlayerView { string player_id = 1; int32 rating = 2; uint32 credit = 3; int32 rating_one_v_one = 4; int32 rating_five_v_five = 5; int32 rating_free_for_all = 6; }
 message PartyView { string party_id = 1; string name = 2; string leader_id = 3; repeated PlayerView members = 4; uint64 revision = 5; string state = 6; }
-message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; reserved 13; repeated BlockedPlayer blocked_players = 14; }
+message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; reserved 13; repeated BlockedPlayer blocked_players = 14; MatchEnded last_match = 15; }
+// How the player's last match ended: for them only, until their next one opens or a day is over.
+// winning_team counts only with TEAM_WON, and like own_team it is a team_index. left: they are held
+// to have left it. host_lost: its server never reported a result.
+message MatchEnded { string match_id = 1; MatchOutcome outcome = 2; uint32 winning_team = 3; int64 ended_ms = 4; optional int32 rating_before = 5; optional int32 rating_after = 6; optional uint32 credit_before = 7; optional uint32 credit_after = 8; bool left = 9; bool host_lost = 10; uint32 own_team = 11; }
 message MatchEvent { string match_id = 1; QueueMode mode = 2; repeated Team teams = 3; string endpoint = 4; string connection_token = 5; }
 // Teams list people in player_ids and computer players in bots.
 message Team { uint32 team_index = 1; repeated string player_ids = 2; repeated Bot bots = 3; }

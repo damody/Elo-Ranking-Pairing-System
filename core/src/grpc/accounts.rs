@@ -1,6 +1,6 @@
 //! Accounts with email address and password in front of the matchmaking.
 use super::{CoreHandle, TokenValidator};
-use crate::{components::QueueMode, id::PlayerId};
+use crate::{components::QueueMode, id::PlayerId, profile::LastResult};
 use erps_accounts::{
     export::{self, Play},
     grpc::{Players, REASON},
@@ -76,6 +76,17 @@ impl Players for CoreHandle {
                     label: blocked.label.clone(),
                 })
                 .collect(),
+            last_match: profile.last_match.as_ref().map(|last| export::LastMatch {
+                id: last.id.to_string(),
+                ended: export::time(last.ended_at_ms),
+                result: match last.result {
+                    LastResult::Won { team } if team == last.own_team => "勝",
+                    LastResult::Won { .. } => "敗",
+                    LastResult::Draw => "平手",
+                    LastResult::NoContest | LastResult::HostLost => "沒有結果",
+                },
+                left: last.left,
+            }),
         })
     }
     async fn admit(&self, player: Uuid) {

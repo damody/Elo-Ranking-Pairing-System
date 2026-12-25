@@ -17,6 +17,19 @@ pub struct Play {
     pub suspended_until: Option<String>,
     #[serde(rename = "封鎖名單")]
     pub blocked: Vec<Blocked>,
+    #[serde(rename = "上一場（最多留一天）")]
+    pub last_match: Option<LastMatch>,
+}
+#[derive(Serialize)]
+pub struct LastMatch {
+    #[serde(rename = "對局編號")]
+    pub id: String,
+    #[serde(rename = "結束時間")]
+    pub ended: String,
+    #[serde(rename = "結果")]
+    pub result: &'static str,
+    #[serde(rename = "被記為中途離開")]
+    pub left: bool,
 }
 #[derive(Serialize)]
 pub struct Mode {
