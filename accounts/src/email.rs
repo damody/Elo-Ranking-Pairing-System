@@ -36,7 +36,11 @@ impl Email {
             && domain_ok)
             .then(|| Self(Zeroizing::new(text.clone())))
     }
-    /// For the mail service and the fingerprint only.
+    /// An address that was normalised before it was stored.
+    pub(crate) fn stored(text: String) -> Self {
+        Self(Zeroizing::new(text))
+    }
+    /// For the mail service, the fingerprint and the encrypted copy only.
     pub fn as_str(&self) -> &str {
         &self.0
     }

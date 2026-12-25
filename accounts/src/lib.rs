@@ -95,12 +95,16 @@ pub enum Error {
     Storage,
 }
 
-/// Hashes and dates only; `Debug` is therefore harmless, but still not implemented.
+/// Hashes, dates and an encrypted address; `Debug` is still not implemented.
 #[derive(Clone, Serialize, Deserialize)]
 struct Account {
     player: Uuid,
     /// Keyed fingerprint of the address.
     email: String,
+    /// The address itself, encrypted. Accounts from before it was kept get it at their next
+    /// login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
     password: String,
     created_day: u64,
     #[serde(default)]
@@ -448,6 +452,7 @@ impl Accounts {
         let password = self.hasher.hash(place, password).await?;
         let now = self.now();
         let ids = self.keys.emails(&email);
+        let address = Some(self.sealed(&email)?);
         self.stored(move |vault| {
             if vault.store.by_email(&ids).is_some() {
                 return Err(Error::WrongCode);
@@ -455,6 +460,7 @@ impl Accounts {
             let mut account = Account {
                 player: Uuid::new_v4(),
                 email: id,
+                address,
                 password,
                 created_day: now / DAY,
                 logins: Vec::new(),
@@ -483,11 +489,13 @@ impl Accounts {
         let password = self.hasher.hash(place, password).await?;
         let now = self.now();
         let (ids, current) = (self.keys.emails(&email), id.clone());
+        let address = Some(self.sealed(&email)?);
         let login = self
             .stored(move |vault| {
                 let account = vault.store.by_email(&ids).cloned();
                 let mut account = account.ok_or(Error::WrongCode)?;
                 account.email = current;
+                account.address = address;
                 account.password = password;
                 account.logins.clear();
                 let login = add_login(&mut account, now)?;
@@ -546,6 +554,7 @@ impl Accounts {
         };
         let now = self.now();
         let (ids, current) = (self.keys.emails(email), self.keys.email(email));
+        let address = Some(self.sealed(email)?);
         self.stored(move |vault| {
             // The password may have been changed or the account deleted meanwhile.
             let account = vault.store.by_email(&ids).cloned();
@@ -554,11 +563,30 @@ impl Accounts {
                 .ok_or(Error::WrongLogin)?;
             account.password = renewed.unwrap_or(known);
             account.email = current;
+            account.address = address;
             let login = add_login(&mut account, now)?;
             vault.put(account, true)?;
             Ok(login)
         })
         .await
+    }
+    fn sealed(&self, email: &Email) -> Result<String, Error> {
+        self.keys.seal(email).map_err(|_| Error::Storage)
+    }
+    /// Where to write to a player, for the server's own letters only: no request returns it.
+    /// Nothing for an unknown player, or one who has not logged in since addresses are kept.
+    pub async fn address(&self, player: Uuid) -> Result<Option<Email>, Error> {
+        let account = self
+            .stored(move |vault| Ok(vault.store.by_player(player).cloned()))
+            .await?;
+        let Some((sealed, id)) = account.and_then(|a| Some((a.address?, a.email))) else {
+            return Ok(None);
+        };
+        let email = self.keys.unseal(&sealed, &id);
+        if email.is_none() {
+            tracing::error!(%player, "the stored address of an account is damaged");
+        }
+        Ok(email)
     }
     /// The player behind a login token. Never waits for the disk.
     pub fn player(&self, token: &str) -> Result<Uuid, Error> {
@@ -642,7 +670,7 @@ impl Accounts {
     ) -> Result<Login, Error> {
         password::check_alone(new)?;
         let before = self.confirm(token, old, source).await?;
-        // Only the fingerprint is known here, which is enough for the address itself.
+        // The fingerprint is enough to recognise the address itself.
         if Email::parse(new).is_some_and(|email| self.keys.emails(&email).contains(&before.email)) {
             return Err(password::LIKE_THE_ADDRESS);
         }

@@ -6,6 +6,7 @@
 use crate::email::Email;
 use anyhow::Context;
 use hmac::{Hmac, Mac};
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::Path};
 use zeroize::Zeroizing;
@@ -113,7 +114,7 @@ impl Keys {
     pub fn password(&self) -> Vec<Key> {
         self.password.clone()
     }
-    /// What is stored of an address. Without the key nobody can test which addresses are in a
+    /// What an account is found by. Without the key nobody can test which addresses are in a
     /// leaked file.
     pub fn email(&self, email: &Email) -> String {
         fingerprint_with(&self.email[0], email)
@@ -127,6 +128,39 @@ impl Keys {
     pub fn knows_email(&self, stored: &str) -> bool {
         let id = stored.split(':').next();
         self.email.iter().any(|key| Some(key.id.as_str()) == id)
+    }
+    /// The address itself, for letters to the player: encrypted with a key derived from the
+    /// current address key, and only valid together with the account's fingerprint.
+    pub fn seal(&self, email: &Email) -> anyhow::Result<String> {
+        let key = &self.email[0];
+        let mut nonce = [0; NONCE_LEN];
+        random(&mut nonce)?;
+        let mut text = Zeroizing::new(email.as_str().as_bytes().to_vec());
+        // Room for the tag, or growing would leave a readable copy behind.
+        text.reserve_exact(aead::MAX_TAG_LEN);
+        sealing(key)
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(fingerprint_with(key, email).as_bytes()),
+                &mut *text,
+            )
+            .map_err(|_| anyhow::anyhow!("an address could not be encrypted"))?;
+        Ok(format!("{}:{}{}", key.id, hex(&nonce), hex(&text)))
+    }
+    /// The address of the account with this fingerprint. Nothing if either was changed.
+    pub fn unseal(&self, sealed: &str, fingerprint: &str) -> Option<Email> {
+        let (id, digits) = sealed.split_once(':')?;
+        let key = self.email.iter().find(|key| key.id == id)?;
+        let mut bytes = Zeroizing::new(unhex(digits)?);
+        let (nonce, text) = bytes.split_at_mut_checked(NONCE_LEN)?;
+        let text = sealing(key)
+            .open_in_place(
+                Nonce::try_assume_unique_for_key(nonce).ok()?,
+                Aad::from(fingerprint.as_bytes()),
+                text,
+            )
+            .ok()?;
+        Some(Email::stored(std::str::from_utf8(text).ok()?.to_owned()))
     }
     pub fn knows_password(&self, stored: &str) -> bool {
         let id = stored.split('$').next();
@@ -149,6 +183,10 @@ impl Keys {
         other.update(b);
         other.verify_slice(&*known).is_ok()
     }
+}
+fn sealing(key: &Key) -> LessSafeKey {
+    let secret = mac(&*key.secret, b"erps-accounts-address-v1");
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &*secret).expect("the key has 32 bytes"))
 }
 fn fingerprint_with(key: &Key, email: &Email) -> String {
     let mac = mac(&*key.secret, email.as_str().as_bytes());
@@ -217,12 +255,53 @@ pub fn hex(bytes: &[u8]) -> String {
         .flat_map(|byte| [digit(byte >> 4), digit(byte & 15)])
         .collect()
 }
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |byte: u8| char::from(byte).to_digit(16).map(|digit| digit as u8);
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| match pair {
+            [high, low] => Some(digit(*high)? << 4 | digit(*low)?),
+            _ => None,
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    fn keys(email: &[char]) -> Keys {
+        let digits = |c: &char| c.to_string().repeat(64);
+        let mut text: String = email.iter().map(|c| format!("email {}\n", digits(c))).collect();
+        text.push_str(&format!("password {}\n", digits(&'f')));
+        Keys::parse(&text).unwrap()
+    }
+    #[test]
+    fn an_address_opens_with_its_own_key_and_account_only() {
+        let [a, b] = ["a@example.com", "b@example.com"].map(|text| Email::parse(text).unwrap());
+        let old = keys(&['1']);
+        let sealed = old.seal(&a).unwrap();
+        assert_ne!(sealed, old.seal(&a).unwrap(), "equal addresses must not look equal");
+        let open = |keys: &Keys, account: &str| {
+            keys.unseal(&sealed, account).map(|email| email.as_str().to_owned())
+        };
+        assert_eq!(open(&old, &old.email(&a)).unwrap(), a.as_str());
+        assert_eq!(open(&keys(&['2', '1']), &old.email(&a)).unwrap(), a.as_str());
+        assert!(open(&old, &old.email(&b)).is_none(), "moved to another account");
+        assert!(open(&keys(&['2']), &old.email(&a)).is_none(), "another key");
+    }
     proptest! {
+        #[test]
+        fn a_changed_address_is_never_opened(at in 0usize..200, to in "[0-9a-g:é]") {
+            let keys = keys(&['1']);
+            let email = Email::parse("player@example.com").unwrap();
+            let sealed = keys.seal(&email).unwrap();
+            let at = at % sealed.len();
+            let changed = format!("{}{to}{}", &sealed[..at], &sealed[at + 1..]);
+            prop_assume!(changed != sealed);
+            prop_assert!(keys.unseal(&changed, &keys.email(&email)).is_none());
+            prop_assert!(keys.unseal(&sealed[..at], &keys.email(&email)).is_none());
+        }
         #[test]
         fn a_damaged_key_file_is_refused_without_quoting_it(text in "(email|password|x)? ?[0-9a-fg]{0,70}\n?.{0,20}") {
             if let Err(error) = Keys::parse(&text) {

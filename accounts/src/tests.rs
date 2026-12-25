@@ -126,7 +126,7 @@ async fn sign_up_log_in_and_play_on_two_computers() {
     assert!(world.accounts.player(&second.token).is_err());
 }
 #[tokio::test]
-async fn the_file_holds_no_address_password_code_or_token() {
+async fn the_file_shows_no_address_password_code_or_token() {
     let world = World::new();
     let login = world.join(EMAIL).await;
     let code = world.code();
@@ -135,8 +135,50 @@ async fn the_file_holds_no_address_password_code_or_token() {
         assert!(!file.contains(secret));
     }
     assert!(file.contains("$argon2id$"));
+    assert!(file.contains("\"address\":"), "kept, but encrypted");
     // The fingerprint needs the key: a plain hash of the address is not in there either.
     assert!(!file.contains(&keys::fingerprint(EMAIL)));
+}
+#[tokio::test]
+async fn the_address_is_kept_for_letters_and_follows_the_keys() {
+    let mut world = World::new();
+    let login = world.join(" Player@Example.com ").await;
+    async fn address(world: &World, player: Uuid) -> Option<String> {
+        let email = world.accounts.address(player).await.unwrap();
+        email.map(|email| email.as_str().to_owned())
+    }
+    assert_eq!(address(&world, login.player).await.unwrap(), EMAIL);
+    assert_eq!(address(&world, Uuid::new_v4()).await, None);
+    let key = world.folder.path().join("accounts.key");
+    Keys::renew(&key, keys::Kind::Email).unwrap();
+    world.restart();
+    assert_eq!(address(&world, login.player).await.unwrap(), EMAIL);
+    let again = world.accounts.login(EMAIL, GOOD, from(1)).await;
+    assert!(again.is_ok());
+    // The old key is not needed any more.
+    world.close();
+    let all = std::fs::read_to_string(&key).unwrap();
+    let mut lines: Vec<_> = all.lines().collect();
+    let old = lines.iter().rposition(|line| line.starts_with("email"));
+    lines.remove(old.unwrap());
+    std::fs::write(&key, lines.join("\n")).unwrap();
+    world.restart();
+    assert_eq!(address(&world, login.player).await.unwrap(), EMAIL);
+
+    // A file from before addresses were kept.
+    let path = world.folder.path().join("accounts.jsonl");
+    let file = world.file();
+    world.close();
+    let (before, rest) = file.split_once("\"address\":\"").unwrap();
+    let (_, after) = rest.split_once("\",").unwrap();
+    std::fs::write(&path, format!("{before}{after}")).unwrap();
+    world.restart();
+    assert_eq!(address(&world, login.player).await, None);
+    let again = world.accounts.login(EMAIL, GOOD, from(1)).await;
+    assert!(again.is_ok());
+    assert_eq!(address(&world, login.player).await.unwrap(), EMAIL);
+    world.accounts.delete(login.player).await.unwrap();
+    assert_eq!(address(&world, login.player).await, None);
 }
 #[tokio::test]
 async fn nobody_learns_who_has_an_account() {
