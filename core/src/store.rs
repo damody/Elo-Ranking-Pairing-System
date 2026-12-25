@@ -25,6 +25,8 @@ use std::{
 const HISTORY_LINES: usize = 10_000;
 /// Longest time a finished match may live only in the operating system's file cache.
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+/// How long replaced lines stay in the file at most.
+const TIDY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct FileStore {
     inner: Arc<Inner>,
@@ -77,13 +79,22 @@ impl FileStore {
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
             .name("erps-store-sync".into())
-            .spawn(move || loop {
-                std::thread::sleep(SYNC_INTERVAL);
-                let Some(inner) = weak.upgrade() else {
-                    return;
-                };
-                if let Err(error) = inner.sync() {
-                    tracing::error!(%error, "state file could not be flushed to disk");
+            .spawn(move || {
+                let mut tidied = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(SYNC_INTERVAL);
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    if let Err(error) = inner.sync() {
+                        tracing::error!(%error, "state file could not be flushed to disk");
+                    }
+                    if tidied.elapsed() >= TIDY_INTERVAL {
+                        tidied = std::time::Instant::now();
+                        if let Err(error) = inner.data.lock().rewrite(&inner.path) {
+                            tracing::error!(%error, "state file could not be tidied");
+                        }
+                    }
                 }
             })?;
         Ok(Self { inner })

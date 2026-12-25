@@ -30,6 +30,17 @@ pub enum CodeFor {
     Register,
     ResetPassword,
 }
+/// Asked before anything else at sign-up. Players under 13 cannot sign up: send nothing at all
+/// for them, not even their address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Age {
+    Under13,
+    /// 13 to 17.
+    Teen {
+        guardian_agreed: bool,
+    },
+    Adult,
+}
 /// Why a request was refused, for the text to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -50,6 +61,10 @@ pub enum Refusal {
     },
     /// The server cannot send mail, so there is no sign-up.
     SignUpClosed,
+    /// Under 13.
+    TooYoung,
+    /// From 13 to 17 a guardian has to agree.
+    GuardianNeeded,
     /// Deleting has to wait for the end of the match.
     InMatch,
     /// No connection, or the server is overloaded: try again later.
@@ -68,6 +83,8 @@ impl Refusal {
                 retry_after_seconds: retry_after(error).unwrap_or(60),
             },
             "no-mail" => Self::SignUpClosed,
+            "too-young" => Self::TooYoung,
+            "guardian-needed" => Self::GuardianNeeded,
             "in-match" => Self::InMatch,
             _ => Self::Unavailable,
         }
@@ -116,6 +133,7 @@ impl AccountClient {
             email: email.into(),
             code: code.into(),
             password: password.into(),
+            ..Default::default()
         }
     }
     pub async fn register(
@@ -123,8 +141,15 @@ impl AccountClient {
         email: &str,
         code: &str,
         password: &str,
+        age: Age,
     ) -> Result<Login, Error> {
-        let request = Self::new_password(email, code, password);
+        let mut request = Self::new_password(email, code, password);
+        let (age, guardian_agreed) = match age {
+            Age::Under13 => (pb::AgeBand::Under13, false),
+            Age::Teen { guardian_agreed } => (pb::AgeBand::AgeBand13To17, guardian_agreed),
+            Age::Adult => (pb::AgeBand::Adult, false),
+        };
+        (request.age, request.guardian_agreed) = (age as i32, guardian_agreed);
         Ok(login(self.rpc.register(request).await?.into_inner()))
     }
     /// Also logs every other device out.

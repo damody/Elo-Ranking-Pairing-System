@@ -118,7 +118,10 @@ enum CodePurpose { CODE_PURPOSE_UNSPECIFIED = 0; CODE_PURPOSE_REGISTER = 1; CODE
 message CodeRequest { ApiVersion api = 1; string email = 2; CodePurpose purpose = 3; }
 // The same answer whether or not the address has an account.
 message CodeResponse { uint32 expires_in_seconds = 1; }
-message NewPasswordRequest { ApiVersion api = 1; string email = 2; string code = 3; string password = 4; }
+// Never a date of birth.
+enum AgeBand { AGE_BAND_UNSPECIFIED = 0; AGE_BAND_UNDER_13 = 1; AGE_BAND_13_TO_17 = 2; AGE_BAND_ADULT = 3; }
+// Only Register needs the age, and between 13 and 17 the consent of a guardian.
+message NewPasswordRequest { ApiVersion api = 1; string email = 2; string code = 3; string password = 4; AgeBand age = 5; bool guardian_agreed = 6; }
 message LoginRequest { ApiVersion api = 1; string email = 2; string password = 3; }
 // login_token is the auth_token of ConnectRequest.
 message LoginResponse { string player_id = 1; string login_token = 2; int64 expires_at_ms = 3; }

@@ -87,7 +87,7 @@ impl World {
     async fn join(&self, email: &str) -> Login {
         self.ask(email, Purpose::Register).await.unwrap();
         let code = self.code();
-        let login = self.accounts.register(email, &code, GOOD, from(1)).await;
+        let login = self.accounts.register(email, &code, GOOD, Age::Adult, from(1)).await;
         login.ok().unwrap()
     }
 }
@@ -207,7 +207,7 @@ async fn nobody_learns_who_has_an_account() {
     assert_eq!(error(nobody), Error::WrongLogin);
     let code = world
         .accounts
-        .register(EMAIL, "12345678", NEW, from(1))
+        .register(EMAIL, "12345678", NEW, Age::Adult, from(1))
         .await;
     let other = world
         .accounts
@@ -228,17 +228,17 @@ async fn codes_are_for_one_use_one_purpose_and_a_short_time() {
         .await
         .is_err());
     assert!(accounts
-        .register("x@example.com", &code, GOOD, from(1))
+        .register("x@example.com", &code, GOOD, Age::Adult, from(1))
         .await
         .is_err());
     let spaced = format!("{} {}", &code[..4], &code[4..]);
     accounts
-        .register(EMAIL, &spaced, GOOD, from(1))
+        .register(EMAIL, &spaced, GOOD, Age::Adult, from(1))
         .await
         .ok()
         .unwrap();
     assert_eq!(
-        error(accounts.register(EMAIL, &code, GOOD, from(1)).await),
+        error(accounts.register(EMAIL, &code, GOOD, Age::Adult, from(1)).await),
         Error::WrongCode
     );
     // Too late.
@@ -249,7 +249,7 @@ async fn codes_are_for_one_use_one_purpose_and_a_short_time() {
     let code = world.code();
     world.wait(CODE_LIFETIME_MS);
     assert!(accounts
-        .register("late@example.com", &code, GOOD, from(1))
+        .register("late@example.com", &code, GOOD, Age::Adult, from(1))
         .await
         .is_err());
     // Five guesses from one place, then even the right one is refused there.
@@ -265,12 +265,12 @@ async fn codes_are_for_one_use_one_purpose_and_a_short_time() {
     };
     for _ in 0..5 {
         let guess = accounts
-            .register("guess@example.com", wrong, GOOD, from(1))
+            .register("guess@example.com", wrong, GOOD, Age::Adult, from(1))
             .await;
         assert_eq!(error(guess), Error::WrongCode);
     }
     assert!(accounts
-        .register("guess@example.com", &code, GOOD, from(1))
+        .register("guess@example.com", &code, GOOD, Age::Adult, from(1))
         .await
         .is_err());
 }
@@ -458,7 +458,7 @@ async fn a_busy_server_punishes_nobody() {
         assert_eq!(error(login), Error::Busy);
         let join = world
             .accounts
-            .register("new@example.com", &code, GOOD, from(2))
+            .register("new@example.com", &code, GOOD, Age::Adult, from(2))
             .await;
         assert_eq!(error(join), Error::Busy);
     }
@@ -471,7 +471,7 @@ async fn a_busy_server_punishes_nobody() {
         .unwrap();
     let join = world
         .accounts
-        .register("new@example.com", &code, GOOD, from(2))
+        .register("new@example.com", &code, GOOD, Age::Adult, from(2))
         .await;
     join.ok().unwrap();
 }
@@ -556,6 +556,47 @@ async fn a_new_password_ends_every_other_login() {
     assert!(matches!(error(last), Error::TooMany { .. }));
 }
 #[tokio::test]
+async fn what_is_over_leaves_the_files_within_a_day() {
+    let world = World::new();
+    let login = world.join(EMAIL).await;
+    let idle = world.join("idle@example.com").await;
+    let secrets = |file: &str| {
+        let line = file.lines().find(|line| line.contains(&login.player.to_string()));
+        let hash = line.unwrap().split_once("\"password\":\"").unwrap().1;
+        hash.split('"').next().unwrap().to_owned()
+    };
+    let old = secrets(&world.file());
+    let changed = world.accounts.change_password(&login.token, GOOD, NEW, from(1));
+    let login = changed.await.ok().unwrap();
+    let limits = || {
+        // Written in the background.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let path = world.folder.path().join("accounts.limits");
+        std::fs::read_to_string(path).unwrap()
+    };
+    assert!(limits().contains("login") || limits().contains("mail-minute"));
+    world.wait(DAY - 5 * MINUTE);
+    world.accounts.flush();
+    assert!(world.file().contains(&old), "not every minute");
+    world.wait(5 * MINUTE);
+    world.accounts.flush();
+    assert!(!world.file().contains(&old));
+    assert!(!limits().contains("mail-minute") && !limits().contains("work-source"));
+    // The server is not restarted and the idle player does not come back.
+    let token = keys::fingerprint(&idle.token);
+    assert!(world.file().contains(&token));
+    for _ in 0..30 {
+        world.wait(DAY);
+        assert!(world.accounts.player(&login.token).is_ok());
+        world.accounts.flush();
+    }
+    assert!(!world.file().contains(&token));
+    assert!(world.file().contains(&idle.player.to_string()), "the account stays");
+    assert!(world.accounts.player(&login.token).is_ok());
+    let back = world.accounts.login("idle@example.com", GOOD, from(1)).await;
+    assert_eq!(back.ok().unwrap().player, idle.player);
+}
+#[tokio::test]
 async fn a_new_address_is_proven_and_replaces_the_old_one() {
     const LATER: &str = "later@example.com";
     let mut world = World::new();
@@ -588,7 +629,7 @@ async fn a_new_address_is_proven_and_replaces_the_old_one() {
         let wrong = change(&world, token, new, &code).await;
         assert_eq!(error(wrong), Error::WrongCode);
     }
-    let wrong = world.accounts.register(LATER, &code, GOOD, from(1)).await;
+    let wrong = world.accounts.register(LATER, &code, GOOD, Age::Adult, from(1)).await;
     assert_eq!(error(wrong), Error::WrongCode);
     change(&world, &login.token, LATER, &code).await.unwrap();
     assert_eq!(world.accounts.player(&login.token), Ok(login.player));
@@ -787,7 +828,7 @@ async fn a_restart_does_not_give_new_attempts() {
     // Waiting codes are gone, which nobody can use to guess longer.
     let late = world
         .accounts
-        .register("new@example.com", &old, GOOD, from(1))
+        .register("new@example.com", &old, GOOD, Age::Adult, from(1))
         .await;
     assert_eq!(error(late), Error::WrongCode);
     let file = world.folder.path().join("accounts.limits");
@@ -939,7 +980,7 @@ async fn the_time_taken_does_not_tell_who_has_an_account() {
         panic!("no code");
     };
     accounts
-        .register(EMAIL, &code, GOOD, from(1))
+        .register(EMAIL, &code, GOOD, Age::Adult, from(1))
         .await
         .ok()
         .unwrap();
@@ -1011,7 +1052,7 @@ proptest::proptest! {
         runtime.block_on(async {
             let accounts = &world.accounts;
             let _ = accounts.request_code(&email, Purpose::Register, None).await;
-            assert!(accounts.register(&email, &text, &text, None).await.is_err());
+            assert!(accounts.register(&email, &text, &text, Age::Adult, None).await.is_err());
             assert!(accounts.login(&email, &text, None).await.is_err());
             assert!(accounts.change_password(&text, &text, &text, None).await.is_err());
             assert!(accounts.confirm_deletion(&text, &text, None).await.is_err());

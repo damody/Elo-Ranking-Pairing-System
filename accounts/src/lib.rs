@@ -78,6 +78,10 @@ pub enum Error {
     #[error("{0}")]
     WeakPassword(&'static str),
     /// Also for an address without an account, so that nobody can find out who plays.
+    #[error("players under 13 cannot sign up")]
+    TooYoung,
+    #[error("players from 13 to 17 need the consent of a guardian")]
+    GuardianNeeded,
     #[error("the email address or the password is wrong")]
     WrongLogin,
     #[error("the password is wrong")]
@@ -96,6 +100,15 @@ pub enum Error {
     Storage,
 }
 
+/// What is known of a player's age: how it was when they signed up, never a date of birth.
+/// There is nothing for younger players, because nothing is stored of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Age {
+    /// From 13 to 17; the player says that a guardian agreed. Nobody has checked it.
+    TeenGuardianAgreed,
+    Adult,
+}
 /// Hashes, dates and an encrypted address; `Debug` is still not implemented.
 #[derive(Clone, Serialize, Deserialize)]
 struct Account {
@@ -107,6 +120,9 @@ struct Account {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<String>,
     password: String,
+    /// Nothing for accounts from before it was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    age: Option<Age>,
     created_day: u64,
     #[serde(default)]
     logins: Vec<LoginRecord>,
@@ -456,6 +472,7 @@ impl Accounts {
         email: &str,
         code: &str,
         password: &str,
+        age: Age,
         source: Option<IpAddr>,
     ) -> Result<Login, Error> {
         let email = Email::parse(email).ok_or(Error::Email)?;
@@ -479,6 +496,7 @@ impl Accounts {
                 email: id,
                 address,
                 password,
+                age: Some(age),
                 created_day: now / DAY,
                 logins: Vec::new(),
             };
@@ -626,8 +644,9 @@ impl Accounts {
         }
         Ok(player)
     }
-    /// Stores which logins were used lately. Call it now and then; a crash before it only
-    /// makes a login end up to a day early.
+    /// Stores which logins were used lately, and once a day takes out of the files what is over
+    /// or was replaced: logins, old passwords, attempts. Call it about once a minute; a crash
+    /// before it only makes a login end up to a day early.
     pub fn flush(&self) {
         if let Some(mailer) = &self.mailer {
             mailer.tidy();
@@ -642,6 +661,12 @@ impl Accounts {
                 // A failure is logged where it happens, and tomorrow is another day.
                 let _ = vault.put(account, false);
             }
+        }
+        let now = self.now();
+        if vault.store.tidy(now) {
+            let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+            index.logins.retain(|_, (_, login)| login.alive(now));
+            lock(&self.limits).tidy(now);
         }
     }
     /// Checks token and password of a sensitive request; returns the account it was for.
@@ -784,6 +809,7 @@ impl Accounts {
             player: account.player.to_string(),
             email: email.map(|email| email.as_str().to_owned()),
             created: export::date(account.created_day),
+            age: export::age(account.age),
             logins: account
                 .logins
                 .iter()

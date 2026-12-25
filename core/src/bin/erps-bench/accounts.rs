@@ -162,6 +162,8 @@ fn new_password(email: &str, code: &str, password: &str) -> pb::NewPasswordReque
         email: email.into(),
         code: code.into(),
         password: password.into(),
+        age: pb::AgeBand::Adult as i32,
+        guardian_agreed: false,
     }
 }
 fn player(number: usize) -> String {

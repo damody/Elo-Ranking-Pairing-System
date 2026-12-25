@@ -1,5 +1,5 @@
 //! The account service as the game's lobby sees it.
-use crate::{mail::Purpose, Accounts, Error, Login};
+use crate::{mail::Purpose, Accounts, Age, Error, Login};
 use erps_proto::v1::{self as pb, account_service_server::AccountService};
 use std::{net::IpAddr, sync::Arc};
 use tonic::{metadata::MetadataMap, Request, Response, Status};
@@ -51,6 +51,8 @@ impl From<Error> for Status {
         let (mut status, reason) = match &error {
             Error::Email => (Self::invalid_argument(text), "email"),
             Error::WeakPassword(_) => (Self::invalid_argument(text), "weak-password"),
+            Error::TooYoung => (Self::failed_precondition(text), "too-young"),
+            Error::GuardianNeeded => (Self::failed_precondition(text), "guardian-needed"),
             Error::WrongLogin => (Self::unauthenticated(text), "wrong-login"),
             Error::WrongPassword => (Self::permission_denied(text), "wrong-password"),
             Error::WrongCode => (Self::failed_precondition(text), "wrong-code"),
@@ -122,9 +124,17 @@ impl AccountService for AccountGrpc {
         let source = self.source(&request);
         let r = request.into_inner();
         check(r.api.as_ref())?;
+        // Before anything else, so that a refusal leaves no trace.
+        let age = match pb::AgeBand::try_from(r.age) {
+            Ok(pb::AgeBand::Adult) => Age::Adult,
+            Ok(pb::AgeBand::AgeBand13To17) if r.guardian_agreed => Age::TeenGuardianAgreed,
+            Ok(pb::AgeBand::AgeBand13To17) => return Err(Error::GuardianNeeded.into()),
+            Ok(pb::AgeBand::Under13) => return Err(Error::TooYoung.into()),
+            _ => return Err(Status::invalid_argument("the age is required")),
+        };
         let login = self
             .accounts
-            .register(&r.email, &r.code, &r.password, source)
+            .register(&r.email, &r.code, &r.password, age, source)
             .await?;
         Ok(answer(login))
     }

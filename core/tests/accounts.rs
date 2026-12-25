@@ -2,7 +2,7 @@
 use erps::{config::PlayerAuth, grpc::DevelopmentTokenValidator, ErpsConfig};
 use erps_accounts::{mail::Outbox, Accounts};
 use erps_client::{
-    account::{AccountClient, CodeFor, Login, Refusal},
+    account::{AccountClient, Age, CodeFor, Login, Refusal},
     host::{Host, HostEvent, HostOptions, Outcome},
     Client, ConnectOptions, Error, Event, QueueMode,
 };
@@ -138,7 +138,10 @@ async fn join(server: &Server, folder: &Path, email: &str) -> Login {
     let seconds = accounts.request_code(email, CodeFor::Register).await;
     assert_eq!(seconds.unwrap(), 900);
     let code = code(folder, email);
-    accounts.register(email, &code, GOOD).await.unwrap()
+    accounts
+        .register(email, &code, GOOD, Age::Adult)
+        .await
+        .unwrap()
 }
 fn version() -> pb::ApiVersion {
     pb::ApiVersion {
@@ -295,9 +298,11 @@ async fn a_new_password_or_logout_closes_open_connections() {
     accounts.logout(&second.token, true).await.unwrap();
 
     let email = "player@example.com";
-    let weak = accounts.register(email, "12345678", "password123").await;
+    let weak = accounts
+        .register(email, "12345678", "password123", Age::Adult)
+        .await;
     assert_eq!(refusal(weak), Refusal::WeakPassword);
-    let code_wrong = accounts.register(email, "12345678", GOOD).await;
+    let code_wrong = accounts.register(email, "12345678", GOOD, Age::Adult).await;
     assert_eq!(refusal(code_wrong), Refusal::WrongCode);
     let nonsense = accounts.request_code("nonsense", CodeFor::Register).await;
     assert_eq!(refusal(nonsense), Refusal::Email);
@@ -329,7 +334,10 @@ async fn logs_and_files_never_show_an_address_password_code_or_token() {
         .await
         .unwrap();
     let code = code(folder.path(), email);
-    let first = accounts.register(email, &code, password).await.unwrap();
+    let first = accounts
+        .register(email, &code, password, Age::Adult)
+        .await
+        .unwrap();
     assert!(accounts.login(email, wrong).await.is_err());
     let second = accounts.login(email, password).await.unwrap();
     let mut client = Client::connect(server.options(&second.token))
@@ -394,6 +402,63 @@ async fn logs_and_files_never_show_an_address_password_code_or_token() {
             assert!(!text.contains(secret), "{name} shows secret number {index}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn children_cannot_sign_up_and_leave_no_trace() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = start(folder.path());
+    let mut accounts = server.accounts().await;
+    let email = "young@example.com";
+    let asked = accounts.request_code(email, CodeFor::Register).await;
+    asked.unwrap();
+    let code = code(folder.path(), email);
+    // The files of attempts are written in the background.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let files = || {
+        let read = |name: &str| std::fs::read(folder.path().join(name)).unwrap();
+        ["accounts.jsonl", "accounts.limits", "state.jsonl"].map(read)
+    };
+    let before = files();
+    for (age, why) in [
+        (Age::Under13, Refusal::TooYoung),
+        (
+            Age::Teen {
+                guardian_agreed: false,
+            },
+            Refusal::GuardianNeeded,
+        ),
+    ] {
+        // As often as they like: a refusal is not even counted.
+        for _ in 0..100 {
+            let refused = accounts.register(email, &code, GOOD, age).await;
+            assert_eq!(refusal(refused), why);
+        }
+    }
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", server.addr));
+    let mut rpc = AccountServiceClient::new(channel.unwrap().connect().await.unwrap());
+    let unasked = pb::NewPasswordRequest {
+        api: Some(version()),
+        email: email.into(),
+        code: code.clone(),
+        password: GOOD.into(),
+        guardian_agreed: true,
+        ..Default::default()
+    };
+    let refused = rpc.register(unasked).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(files() == before);
+
+    let teen = Age::Teen {
+        guardian_agreed: true,
+    };
+    let login = accounts.register(email, &code, GOOD, teen).await.unwrap();
+    let text = accounts.export_data(&login.token, GOOD).await.unwrap();
+    assert!(text.contains("註冊時 13 到 17 歲，並表示監護人同意"));
+    let adult = join(&server, folder.path(), "player@example.com").await;
+    let text = accounts.export_data(&adult.token, GOOD).await.unwrap();
+    assert!(text.contains("註冊時已滿 18 歲"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -496,6 +561,8 @@ async fn nonsense_does_not_stop_the_server() {
             email: email.clone(),
             code,
             password: password.clone(),
+            age: pb::AgeBand::Adult as i32,
+            ..Default::default()
         };
         assert!(rpc.register(new.clone()).await.is_err());
         assert!(rpc.reset_password(new).await.is_err());

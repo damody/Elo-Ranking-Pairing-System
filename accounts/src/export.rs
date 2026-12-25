@@ -1,4 +1,5 @@
 //! Everything the server knows about one player, as a file for the player to keep.
+use crate::Age;
 use serde::Serialize;
 
 /// What the matchmaking side stores of a player.
@@ -45,6 +46,8 @@ pub(crate) struct Document {
     pub email: Option<String>,
     #[serde(rename = "帳號建立日期")]
     pub created: String,
+    #[serde(rename = "年齡範圍")]
+    pub age: &'static str,
     #[serde(rename = "登入中的裝置")]
     pub logins: Vec<Device>,
     #[serde(flatten)]
@@ -65,6 +68,13 @@ pub(crate) const NOTES: &[&str] = &[
     "這個檔有你的信箱，請自己收好。",
 ];
 
+pub(crate) fn age(age: Option<Age>) -> &'static str {
+    match age {
+        Some(Age::Adult) => "註冊時已滿 18 歲",
+        Some(Age::TeenGuardianAgreed) => "註冊時 13 到 17 歲，並表示監護人同意",
+        None => "沒有問過",
+    }
+}
 /// Like `2026-12-25 07:05`.
 pub fn time(ms: u64) -> String {
     let minutes = ms / 60_000;

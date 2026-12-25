@@ -92,6 +92,18 @@ impl Limits {
         });
         lines.collect()
     }
+    /// Drops what is over, also from the file.
+    pub fn tidy(&mut self, now: u64) {
+        for table in self.tables.values_mut() {
+            table.retain(|_, entry| entry.ends_ms > now);
+        }
+        let snapshot = self.snapshot();
+        let entries = self.tables.values().map(HashMap::len).sum();
+        if let Some(journal) = &mut self.journal {
+            journal.lines = entries;
+            journal.send(Step::Replace(snapshot));
+        }
+    }
     fn name(&self, about: &[&str]) -> String {
         keys::hex(&keys::mac(&*self.key, about.join("|").as_bytes())[..16])
     }

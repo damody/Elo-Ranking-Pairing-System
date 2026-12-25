@@ -12,6 +12,8 @@ use std::{
 };
 use uuid::Uuid;
 
+/// How long replaced lines and logins that are over stay in the file at most.
+const TIDY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Superseded lines kept before the file is rewritten.
 const HISTORY_LINES: usize = 1_000;
 
@@ -28,6 +30,7 @@ pub struct Store {
     file: Option<File>,
     lines: usize,
     damaged: bool,
+    tidy_at: u64,
     accounts: HashMap<Uuid, Account>,
     by_email: HashMap<String, Uuid>,
 }
@@ -39,6 +42,7 @@ impl Store {
             file: None,
             lines: 0,
             damaged: false,
+            tidy_at: now + TIDY_MS,
             accounts: HashMap::new(),
             by_email: HashMap::new(),
         };
@@ -61,11 +65,27 @@ impl Store {
                 }
             }
         }
-        for account in store.accounts.values_mut() {
-            account.logins.retain(|login| login.alive(now));
-        }
+        store.end_logins(now);
         store.rewrite()?;
         Ok(store)
+    }
+    fn end_logins(&mut self, now: u64) {
+        for account in self.accounts.values_mut() {
+            account.logins.retain(|login| login.alive(now));
+        }
+    }
+    /// Once a day: rewrites the file without what is over or was replaced. Tells whether it
+    /// did; after a failure it is tried again next time.
+    pub fn tidy(&mut self, now: u64) -> bool {
+        if now < self.tidy_at {
+            return false;
+        }
+        self.end_logins(now);
+        let done = self.rewrite().map_err(failed).is_ok();
+        if done {
+            self.tidy_at = now + TIDY_MS;
+        }
+        done
     }
     /// Finds an account by the fingerprints of its address under all keys.
     pub fn by_email(&self, emails: &[String]) -> Option<&Account> {

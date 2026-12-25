@@ -1,7 +1,7 @@
 //! `erps-server --lan-test` as its own process, met by clients that know no system certificates,
 //! like the game on Android.
 use erps_client::{
-    account::{AccountClient, CodeFor},
+    account::{AccountClient, Age, CodeFor},
     host::{Host, HostOptions},
     Client, ConnectOptions,
 };
@@ -68,7 +68,10 @@ async fn a_phone_signs_up_and_a_host_registers() {
     let code = mail.split(|c: char| !c.is_ascii_digit());
     let code = code.into_iter().find(|digits| digits.len() == 8).unwrap();
     let password = "correct horse battery";
-    let login = accounts.register(email, code, password).await.unwrap();
+    let login = accounts
+        .register(email, code, password, Age::Adult)
+        .await
+        .unwrap();
     // By name as well, and with the login as the identity.
     let player = Client::connect(options("localhost", &login.token)).await;
     player.unwrap();
