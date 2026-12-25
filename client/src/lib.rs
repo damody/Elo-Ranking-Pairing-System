@@ -39,6 +39,11 @@ pub const PARTY_GAME_VERSION: &str = "party-game-version";
 pub const AGE_NEEDED: &str = "age-needed";
 /// The same, but for somebody else in the party.
 pub const PARTY_AGE_NEEDED: &str = "party-age-needed";
+/// The player's last match is still running, or about to start: they can only go back to it.
+/// [`State::match_id`] is set until it is over.
+pub const IN_MATCH: &str = "in-match";
+/// The same, but for somebody else in the party.
+pub const PARTY_IN_MATCH: &str = "party-in-match";
 impl Error {
     /// The server's fixed name for why it refused, where it has one.
     pub fn reason(&self) -> Option<&str> {
@@ -623,9 +628,17 @@ impl Client {
     }
 }
 
+/// How a connection that died without a word is noticed, as after a change of network or a
+/// phone's sleep: asked this often, given up after so long without an answer. A slow phone
+/// needs a while to answer.
+const ALIVE_EVERY: Duration = Duration::from_secs(5);
+const ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 async fn channel(options: &ConnectOptions) -> Result<Channel, Error> {
-    let mut endpoint =
-        Endpoint::from_shared(options.endpoint.clone())?.connect_timeout(options.connect_timeout);
+    let mut endpoint = Endpoint::from_shared(options.endpoint.clone())?
+        .connect_timeout(options.connect_timeout)
+        .http2_keep_alive_interval(ALIVE_EVERY)
+        .keep_alive_timeout(ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true);
     if let Some(domain) = &options.tls_domain {
         endpoint = endpoint.tls_config(tls_config(domain, options.tls_ca_pem.as_deref()))?;
     }

@@ -258,6 +258,9 @@ pub const PARTY_GAME_VERSION: &str = "party-game-version";
 /// Or the account is from before the age was asked: the player's own, or a party member's.
 pub const AGE_NEEDED: &str = "age-needed";
 pub const PARTY_AGE_NEEDED: &str = "party-age-needed";
+/// Or a match is not over yet: the player's own, or a party member's.
+pub const IN_MATCH: &str = "in-match";
+pub const PARTY_IN_MATCH: &str = "party-in-match";
 fn refusal(reason: &'static str, text: &str) -> Status {
     let mut status = Status::failed_precondition(text);
     let reason = tonic::metadata::MetadataValue::from_static(reason);
@@ -736,12 +739,15 @@ impl MatchmakingService for MatchmakingGrpc {
                         "all party members must be online",
                     ));
                 }
-                if eligibility.members.iter().any(|member| {
-                    s.player_match.contains_key(member) || s.player_proposal.contains_key(member)
-                }) {
-                    return Err(Status::failed_precondition(
-                        "a party member is still in a match",
-                    ));
+                let busy = |player: &PlayerId| {
+                    s.player_match.contains_key(player) || s.player_proposal.contains_key(player)
+                };
+                if busy(&player) {
+                    return Err(refusal(IN_MATCH, "the player is still in a match"));
+                }
+                if eligibility.members.iter().any(busy) {
+                    let text = "a party member is still in a match";
+                    return Err(refusal(PARTY_IN_MATCH, text));
                 }
                 if eligibility
                     .members
@@ -1524,6 +1530,7 @@ async fn serve_all(
     #[cfg(feature = "accounts")]
     let proxies = config.proxies()?;
     let drain_mode = config.drain_mode;
+    let alive = std::time::Duration::from_secs(config.keepalive_seconds);
     let grace = std::time::Duration::from_secs(config.graceful_shutdown_seconds);
     let profiles: Arc<dyn PlayerProfileProvider> = match &config.state_path {
         Some(path) => Arc::new(crate::store::FileStore::open(path)?),
@@ -1579,7 +1586,10 @@ async fn serve_all(
     if drain_mode {
         reporter.set_not_serving::<pb::matchmaking_service_server::MatchmakingServiceServer<MatchmakingGrpc>>().await;
     }
-    let mut builder = tonic::transport::Server::builder();
+    // A connection can die without a word. Its player must not be put into a match.
+    let mut builder = tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(alive))
+        .http2_keepalive_timeout(Some(alive * 2));
     if let Some((certificate, key)) = tls_pair {
         let identity = tonic::transport::Identity::from_pem(
             tokio::fs::read(certificate).await?,

@@ -957,3 +957,108 @@ async fn a_player_with_another_game_version_is_told_before_queueing() {
     let long = server.options("long").with_game_version("x".repeat(65));
     assert!(Client::connect(long).await.is_err());
 }
+
+/// Passes connections on to a server until they are silenced: then they stay open, but nothing
+/// gets through any more, like a phone that lost its network.
+struct Line {
+    addr: SocketAddr,
+    silenced: tokio::sync::watch::Sender<usize>,
+}
+impl Line {
+    async fn to(server: SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (silenced, watch) = tokio::sync::watch::channel(0);
+        tokio::spawn(async move {
+            for number in 1.. {
+                let (mut near, _) = listener.accept().await.unwrap();
+                let mut watch = watch.clone();
+                tokio::spawn(async move {
+                    let mut far = tokio::net::TcpStream::connect(server).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                        _ = watch.wait_for(|silenced| *silenced >= number) => {}
+                    }
+                    std::future::pending::<()>().await
+                });
+            }
+        });
+        Self { addr, silenced }
+    }
+    fn options(&self, token: &str) -> ConnectOptions {
+        ConnectOptions::plaintext_loopback(format!("http://{}", self.addr), token)
+    }
+    /// Silences the first connections; later ones work.
+    fn silence(&self, connections: usize) {
+        self.silenced.send(connections).unwrap();
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_player_whose_connection_died_silently_still_hears_of_the_match() {
+    let server = Server::start(ErpsConfig {
+        ready_timeout_seconds: 60,
+        ..Default::default()
+    })
+    .await;
+    let (_host, _launches) = server.host(1).await;
+    let line = Line::to(server.addr).await;
+    let mut phone = Client::connect(line.options("phone")).await.unwrap();
+    let mut events = phone.events().await.unwrap();
+    let mut other = Client::connect(server.options("other")).await.unwrap();
+    let _others = other.events().await.unwrap();
+    for (client, name) in [(&mut phone, "Phone"), (&mut other, "Other")] {
+        let party = client.create_party(name).await.unwrap();
+        if name == "Other" {
+            line.silence(1);
+        }
+        let regions = ["tw".to_owned()];
+        let mode = QueueMode::OneVsOne;
+        let queued = client.enqueue(party.entity_id, party.revision, mode, regions);
+        queued.await.unwrap();
+    }
+    let found = async {
+        loop {
+            if let Some(Ok(Event::Proposal { proposal_id, .. })) = events.next().await {
+                return proposal_id;
+            }
+        }
+    };
+    let proposal = timeout(LONG, found)
+        .await
+        .expect("the player heard nothing");
+    phone.accept_match(proposal).await.unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_player_who_is_gone_without_a_word_is_not_put_into_a_match() {
+    let server = Server::start(ErpsConfig {
+        keepalive_seconds: 1,
+        disconnect_grace_seconds: 60,
+        ..Default::default()
+    })
+    .await;
+    let (_host, _launches) = server.host(1).await;
+    let line = Line::to(server.addr).await;
+    let mut phone = Client::connect(line.options("phone")).await.unwrap();
+    let _events = phone.events().await.unwrap();
+    let party = phone.create_party("Phone").await.unwrap();
+    let mode = QueueMode::OneVsOne;
+    let regions = || ["tw".to_owned()];
+    let queued = phone.enqueue(party.entity_id, party.revision, mode, regions());
+    queued.await.unwrap();
+    line.silence(usize::MAX);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut other = Client::connect(server.options("other")).await.unwrap();
+    let mut events = other.events().await.unwrap();
+    let party = other.create_party("Other").await.unwrap();
+    let queued = other.enqueue(party.entity_id, party.revision, mode, regions());
+    queued.await.unwrap();
+    let found = async {
+        while let Some(event) = events.next().await {
+            if matches!(event, Ok(Event::Proposal { .. })) {
+                return;
+            }
+        }
+    };
+    let found = timeout(Duration::from_secs(2), found).await;
+    assert!(found.is_err(), "matched with somebody who is not there");
+}

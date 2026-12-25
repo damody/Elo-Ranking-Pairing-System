@@ -29,6 +29,9 @@ pub struct ErpsConfig {
     /// late still gets the time above.
     pub placement_total_seconds: u64,
     pub disconnect_grace_seconds: u64,
+    /// Every connection is asked this often whether it is still there, and closed after twice
+    /// as long without an answer. Only then does the disconnect grace begin.
+    pub keepalive_seconds: u64,
     pub reject_credit_penalty: u8,
     pub timeout_credit_penalty: u8,
     pub minimum_credit: u8,
@@ -134,6 +137,7 @@ impl Default for ErpsConfig {
             placement_timeout_seconds: 20,
             placement_total_seconds: 60,
             disconnect_grace_seconds: 30,
+            keepalive_seconds: 10,
             reject_credit_penalty: 2,
             timeout_credit_penalty: 5,
             minimum_credit: 60,
@@ -246,6 +250,7 @@ impl ErpsConfig {
             ("placement_timeout_seconds", self.placement_timeout_seconds),
             ("placement_total_seconds", self.placement_total_seconds),
             ("disconnect_grace_seconds", self.disconnect_grace_seconds),
+            ("keepalive_seconds", self.keepalive_seconds),
             (
                 "credit_suspension_base_seconds",
                 self.credit_suspension_base_seconds,
