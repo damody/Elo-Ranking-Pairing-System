@@ -10,7 +10,6 @@ use std::{
 fn server() -> CString {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
     std::thread::spawn(move || {
         let config = erps::ErpsConfig {
             allow_development_plaintext: true,
@@ -18,15 +17,9 @@ fn server() -> CString {
         };
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(erps::grpc::serve(addr, config, std::future::pending()))
+            .block_on(erps::grpc::serve(listener, config, std::future::pending()))
             .unwrap();
     });
-    for _ in 0..200 {
-        if std::net::TcpStream::connect(addr).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
     CString::new(format!("http://{addr}")).unwrap()
 }
 unsafe fn connect(endpoint: &CStr, name: &CStr) -> *mut ErpsClient {

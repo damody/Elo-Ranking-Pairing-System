@@ -366,7 +366,8 @@ pub async fn run(seconds: u64) -> anyhow::Result<()> {
         settings,
     )?;
     println!("one password check: {:?}", accounts.check_time());
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
     let config = ErpsConfig {
         allow_development_plaintext: true,
         player_auth: PlayerAuth::Account,
@@ -377,14 +378,13 @@ pub async fn run(seconds: u64) -> anyhow::Result<()> {
         ..Default::default()
     };
     let served = serve_with_accounts(
-        addr,
+        listener,
         config,
         Arc::new(accounts),
         Arc::new(DevelopmentTokenValidator),
         std::future::pending(),
     );
     tokio::spawn(async move { served.await.expect("the server runs") });
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let mut world = World {
         addr,

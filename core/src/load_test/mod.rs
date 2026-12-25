@@ -799,19 +799,17 @@ pub async fn run_grpc(config: &ScenarioConfig) -> Result<TransportReport, String
     let started = Instant::now();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    drop(listener);
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let server_config = crate::ErpsConfig {
         allow_development_plaintext: true,
         ..Default::default()
     };
     tokio::spawn(async move {
-        let _ = crate::grpc::serve(addr, server_config, async {
+        let _ = crate::grpc::serve(listener, server_config, async {
             let _ = stop_rx.await;
         })
         .await;
     });
-    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
     let endpoint = format!("http://{addr}");
     let mut game = GameServerServiceClient::connect(endpoint.clone())
         .await

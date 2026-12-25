@@ -11,7 +11,7 @@ use erps_proto::v1::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener},
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -41,12 +41,23 @@ impl Drop for Server {
 }
 impl Server {
     async fn start(config: ErpsConfig) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        Self::start_at(addr, config).await
+        Self::start_at(Self::bind(0), config).await
     }
-    async fn start_at(addr: SocketAddr, config: ErpsConfig) -> Self {
+    fn bind(port: u16) -> TcpListener {
+        TcpListener::bind(("127.0.0.1", port)).unwrap()
+    }
+    /// For a server that comes back where it was: a port the system gives to nobody else while
+    /// it is away. The ones it chooses itself are above these.
+    fn bind_lasting() -> TcpListener {
+        (0..100)
+            .find_map(|_| {
+                let port = 20_000 + (uuid::Uuid::new_v4().as_u128() % 10_000) as u16;
+                TcpListener::bind(("127.0.0.1", port)).ok()
+            })
+            .expect("no free port")
+    }
+    async fn start_at(listener: TcpListener, config: ErpsConfig) -> Self {
+        let addr = listener.local_addr().unwrap();
         let config = ErpsConfig {
             allow_development_plaintext: true,
             graceful_shutdown_seconds: 1,
@@ -61,18 +72,12 @@ impl Server {
         let (finished, done) = oneshot::channel();
         runtime.spawn(async move {
             // Open streams outlive the grace period in some tests; that is not an error here.
-            let _ = erps::grpc::serve(addr, config, async {
+            let _ = erps::grpc::serve(listener, config, async {
                 let _ = stopped.await;
             })
             .await;
             let _ = finished.send(());
         });
-        for _ in 0..200 {
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         Self {
             addr,
             stop: Some(stop),
@@ -278,8 +283,8 @@ async fn a_restart_in_the_middle_of_a_match_loses_nothing() {
         ..Default::default()
     };
     let path = folder.path().join("state.jsonl");
-    let server = Server::start(config(&path)).await;
-    let addr = server.addr;
+    let server = Server::start_at(Server::bind_lasting(), config(&path)).await;
+    let port = server.addr.port();
     let (host, mut launches) = server.host(2).await;
     let mut joining = Vec::new();
     for name in ["left", "right"] {
@@ -305,7 +310,7 @@ async fn a_restart_in_the_middle_of_a_match_loses_nothing() {
         tokio::spawn(async move { host.report(&id, Outcome::Won(0), []).await })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let server = Server::start_at(addr, config(&path)).await;
+    let server = Server::start_at(Server::bind(port), config(&path)).await;
     timeout(LONG, reporting).await.unwrap().unwrap().unwrap();
     // The old clients reconnect by themselves, commands included.
     for (client, _) in &mut clients {
@@ -322,7 +327,7 @@ async fn a_restart_in_the_middle_of_a_match_loses_nothing() {
         assert!(state.current_match.is_none());
     }
     server.stop().await;
-    let server = Server::start_at(addr, config(&path)).await;
+    let server = Server::start_at(Server::bind(port), config(&path)).await;
     let mut ratings = Vec::new();
     for name in ["left", "right"] {
         let mut client = Client::connect(server.options(name)).await.unwrap();

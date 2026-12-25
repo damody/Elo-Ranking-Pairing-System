@@ -40,21 +40,19 @@ async fn matched(stream: &mut erps_client::EventStream) -> (String, String) {
 async fn real_grpc_party_ready_launch_and_endpoint() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let config = ErpsConfig {
             allow_development_plaintext: true,
             ..ErpsConfig::default()
         };
-        erps::grpc::serve(addr, config, async {
+        erps::grpc::serve(listener, config, async {
             let _ = stop_rx.await;
         })
         .await
         .unwrap()
     });
     let endpoint = format!("http://{addr}");
-    sleep(Duration::from_millis(100)).await;
     let mut game = GameServerServiceClient::connect(endpoint.clone())
         .await
         .unwrap();

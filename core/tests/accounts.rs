@@ -66,7 +66,6 @@ fn start_behind(folder: &Path, proxies: &[&str]) -> Server {
     LOG.start();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
     let path = |name: &str| folder.join(name).display().to_string();
     let config = ErpsConfig {
         allow_development_plaintext: true,
@@ -97,18 +96,12 @@ fn start_behind(folder: &Path, proxies: &[&str]) -> Server {
         .build()
         .unwrap();
     runtime.spawn(erps::grpc::serve_with_accounts(
-        addr,
+        listener,
         config,
         Arc::new(accounts),
         Arc::new(DevelopmentTokenValidator),
         std::future::pending(),
     ));
-    for _ in 0..200 {
-        if std::net::TcpStream::connect(addr).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
     Server {
         addr,
         runtime: Some(runtime),
@@ -666,7 +659,7 @@ async fn passwords_never_travel_in_the_open() {
         ..Default::default()
     };
     let served = erps::grpc::serve_with_accounts(
-        "0.0.0.0:0".parse().unwrap(),
+        SocketAddr::from(([0, 0, 0, 0], 0)),
         config,
         Arc::new(accounts.unwrap()),
         Arc::new(DevelopmentTokenValidator),

@@ -1372,8 +1372,41 @@ impl AdminService for AdminGrpc {
     }
 }
 
+/// Where a server listens. With a socket that is already bound no other program can take the port
+/// before the server has it, and the caller knows the port the system chose.
+pub enum Listen {
+    At(std::net::SocketAddr),
+    On(std::net::TcpListener),
+}
+impl From<std::net::SocketAddr> for Listen {
+    fn from(addr: std::net::SocketAddr) -> Self {
+        Self::At(addr)
+    }
+}
+impl From<std::net::TcpListener> for Listen {
+    fn from(listener: std::net::TcpListener) -> Self {
+        Self::On(listener)
+    }
+}
+impl Listen {
+    fn addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        match self {
+            Self::At(addr) => Ok(*addr),
+            Self::On(listener) => listener.local_addr(),
+        }
+    }
+    fn bind(self) -> std::io::Result<tokio::net::TcpListener> {
+        let listener = match self {
+            Self::At(addr) => std::net::TcpListener::bind(addr)?,
+            Self::On(listener) => listener,
+        };
+        listener.set_nonblocking(true)?;
+        tokio::net::TcpListener::from_std(listener)
+    }
+}
+
 pub async fn serve(
-    addr: std::net::SocketAddr,
+    listen: impl Into<Listen>,
     config: ErpsConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
@@ -1382,11 +1415,17 @@ pub async fn serve(
             "production TLS requires serve_with_validator and a trusted identity validator"
         );
     }
-    serve_with_validator(addr, config, Arc::new(DevelopmentTokenValidator), shutdown).await
+    serve_with_validator(
+        listen,
+        config,
+        Arc::new(DevelopmentTokenValidator),
+        shutdown,
+    )
+    .await
 }
 
 pub async fn serve_with_validator(
-    addr: std::net::SocketAddr,
+    listen: impl Into<Listen>,
     config: ErpsConfig,
     validator: Arc<dyn TokenValidator>,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -1397,7 +1436,7 @@ pub async fn serve_with_validator(
         );
     }
     serve_with_validators(
-        addr,
+        listen,
         config,
         validator,
         Arc::new(DevelopmentTokenValidator),
@@ -1407,14 +1446,14 @@ pub async fn serve_with_validator(
 }
 
 pub async fn serve_with_validators(
-    addr: std::net::SocketAddr,
+    listen: impl Into<Listen>,
     config: ErpsConfig,
     validator: Arc<dyn TokenValidator>,
     server_validator: Arc<dyn ServerTokenValidator>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     serve_all(
-        addr,
+        listen.into(),
         config,
         validator,
         server_validator,
@@ -1427,7 +1466,7 @@ pub async fn serve_with_validators(
 /// Players log in with email address and password; see [`erps_accounts`].
 #[cfg(feature = "accounts")]
 pub async fn serve_with_accounts(
-    addr: std::net::SocketAddr,
+    listen: impl Into<Listen>,
     config: ErpsConfig,
     accounts: Arc<erps_accounts::Accounts>,
     server_validator: Arc<dyn ServerTokenValidator>,
@@ -1435,7 +1474,7 @@ pub async fn serve_with_accounts(
 ) -> anyhow::Result<()> {
     let validator = accounts.clone();
     serve_all(
-        addr,
+        listen.into(),
         config,
         validator,
         server_validator,
@@ -1445,7 +1484,7 @@ pub async fn serve_with_accounts(
     .await
 }
 async fn serve_all(
-    addr: std::net::SocketAddr,
+    listen: Listen,
     config: ErpsConfig,
     validator: Arc<dyn TokenValidator>,
     server_validator: Arc<dyn ServerTokenValidator>,
@@ -1453,6 +1492,7 @@ async fn serve_all(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     config.validate()?;
+    let addr = listen.addr()?;
     let tls_pair = config
         .tls_certificate_path
         .clone()
@@ -1541,7 +1581,9 @@ async fn serve_all(
         .add_service(admin);
     #[cfg(feature = "accounts")]
     let server = server.add_optional_service(accounts);
-    let incoming = tonic::transport::server::TcpIncoming::new(addr, true, None)
+    let listener = listen.bind()?;
+    let addr = listener.local_addr()?;
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
         .map_err(|error| anyhow::anyhow!(error))?;
     tracing::info!(%addr, "listening");
     // A router may lead strangers here. A connection that failed is for the server to handle.
@@ -1866,20 +1908,21 @@ mod tests {
     }
     #[tokio::test]
     async fn production_plaintext_is_rejected_and_graceful_shutdown_completes() {
-        let result = serve("0.0.0.0:0".parse().unwrap(), ErpsConfig::default(), async {
-        })
+        let result = serve(
+            std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            ErpsConfig::default(),
+            async {},
+        )
         .await;
         assert!(result.unwrap_err().to_string().contains("plaintext ERPS"));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
         let config = ErpsConfig {
             allow_development_plaintext: true,
             ..Default::default()
         };
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            serve(addr, config, async {}),
+            serve(listener, config, async {}),
         )
         .await
         .unwrap()
@@ -1901,7 +1944,6 @@ mod tests {
         std::fs::write(&key_path, key_pem).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
         let player = PlayerId::new();
         let server = ServerId::new();
         let config = ErpsConfig {
@@ -1911,7 +1953,7 @@ mod tests {
         };
         let (stop_tx, stop_rx) = oneshot::channel();
         let running = tokio::spawn(serve_with_validators(
-            addr,
+            listener,
             config,
             Arc::new(StaticTokenValidator {
                 identities: BTreeMap::from([("signed-player".into(), player)]),
@@ -1923,7 +1965,6 @@ mod tests {
                 let _ = stop_rx.await;
             },
         ));
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let channel = Endpoint::from_shared(format!("https://localhost:{}", addr.port()))
             .unwrap()
             .tls_config(
@@ -2006,10 +2047,9 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
         let (stop_tx, stop_rx) = oneshot::channel();
         let running = tokio::spawn(serve(
-            addr,
+            listener,
             ErpsConfig {
                 allow_development_plaintext: true,
                 graceful_shutdown_seconds: 1,
@@ -2020,18 +2060,9 @@ mod tests {
             },
         ));
         let endpoint = format!("http://{addr}");
-        let mut health = loop {
-            match tonic::transport::Endpoint::from_shared(endpoint.clone())
-                .unwrap()
-                .connect()
-                .await
-            {
-                Ok(channel) => {
-                    break tonic_health::pb::health_client::HealthClient::new(channel);
-                }
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
-            }
-        };
+        let channel = tonic::transport::Endpoint::from_shared(endpoint).unwrap();
+        let channel = channel.connect().await.unwrap();
+        let mut health = tonic_health::pb::health_client::HealthClient::new(channel);
         for service in [
             <pb::matchmaking_service_server::MatchmakingServiceServer<MatchmakingGrpc> as NamedService>::NAME,
             <pb::game_server_service_server::GameServerServiceServer<GameServerGrpc> as NamedService>::NAME,

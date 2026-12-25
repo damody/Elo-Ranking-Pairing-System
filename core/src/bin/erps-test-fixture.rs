@@ -1,8 +1,5 @@
 use erps_proto::v1::{self as pb, game_server_service_client::GameServerServiceClient};
-use tokio::{
-    sync::mpsc,
-    time::{sleep, Duration},
-};
+use tokio::{sync::mpsc, time::Duration};
 use tokio_stream::wrappers::ReceiverStream;
 fn api() -> pb::ApiVersion {
     pb::ApiVersion {
@@ -13,20 +10,19 @@ fn api() -> pb::ApiVersion {
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let addr = "127.0.0.1:50059".parse()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:50059")?;
     let config = erps::ErpsConfig {
         allow_development_plaintext: true,
         ..Default::default()
     };
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        erps::grpc::serve(addr, config, async {
+        erps::grpc::serve(listener, config, async {
             let _ = stop_rx.await;
         })
         .await
         .unwrap()
     });
-    sleep(Duration::from_millis(100)).await;
     let mut game = GameServerServiceClient::connect("http://127.0.0.1:50059").await?;
     let server_id = uuid::Uuid::new_v4().to_string();
     game.register(pb::RegisterServerRequest {

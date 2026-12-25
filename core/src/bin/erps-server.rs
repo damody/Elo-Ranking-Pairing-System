@@ -38,7 +38,7 @@ async fn main() -> anyhow::Result<()> {
         .transpose()?
         .unwrap_or_default();
     config.validate()?;
-    let address = std::env::var("ERPS_LISTEN")
+    let address: std::net::SocketAddr = std::env::var("ERPS_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:50051".into())
         .parse()?;
     let auth_maps = (
@@ -88,13 +88,19 @@ async fn main() -> anyhow::Result<()> {
 /// Says where the files are, never what is in them.
 #[cfg(feature = "accounts")]
 async fn lan_test(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::Context;
     let (folder, address) = match args {
         [folder] => (folder, "lan"),
         [folder, address] => (folder, address.as_str()),
         _ => anyhow::bail!("expected: --lan-test FOLDER [lan|ADDRESS][:PORT]"),
     };
     let address = erps::lan::address(address)?;
-    let setup = erps::lan::setup(folder.as_ref(), *address.ip())?;
+    let ip = *address.ip();
+    // Port 0 lets the system choose, so ask what it became.
+    let listener = std::net::TcpListener::bind(address)
+        .with_context(|| format!("cannot listen on {address}"))?;
+    let address = listener.local_addr()?;
+    let setup = erps::lan::setup(folder.as_ref(), ip)?;
     println!("ERPS test server for the local network: https://{address}");
     println!("Root certificate for clients: {}", setup.root.display());
     println!(
@@ -107,7 +113,7 @@ async fn lan_test(args: &[String]) -> anyhow::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     };
     let (config, hosts) = (setup.config, Arc::new(setup.hosts));
-    serve_accounts(address.into(), config, Some(hosts), shutdown).await
+    serve_accounts(listener, config, Some(hosts), shutdown).await
 }
 #[cfg(feature = "accounts")]
 fn new_key(args: &[String]) -> anyhow::Result<()> {
@@ -130,7 +136,7 @@ fn new_key(args: &[String]) -> anyhow::Result<()> {
 }
 #[cfg(feature = "accounts")]
 async fn serve_accounts(
-    address: std::net::SocketAddr,
+    listen: impl Into<erps::grpc::Listen>,
     config: erps::ErpsConfig,
     servers: Option<Arc<dyn erps::grpc::ServerTokenValidator>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
@@ -167,5 +173,5 @@ async fn serve_accounts(
             },
         },
     )?;
-    erps::grpc::serve_with_accounts(address, config, Arc::new(accounts), servers, shutdown).await
+    erps::grpc::serve_with_accounts(listen, config, Arc::new(accounts), servers, shutdown).await
 }

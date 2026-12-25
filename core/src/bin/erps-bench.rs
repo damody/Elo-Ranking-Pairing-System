@@ -220,7 +220,6 @@ impl Target {
         use std::sync::Arc;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
         let folder = std::env::var("ERPS_BENCH_TLS").ok();
         let file = |name: &str| folder.as_ref().map(|folder| format!("{folder}/{name}"));
         config.allow_development_plaintext = folder.is_none();
@@ -235,14 +234,13 @@ impl Target {
         config.server_classes.insert("bench".into(), class);
         let anybody = Arc::new(DevelopmentTokenValidator);
         let served = erps::grpc::serve_with_validators(
-            addr,
+            listener,
             config,
             anybody.clone(),
             anybody,
             std::future::pending(),
         );
         tokio::spawn(async move { served.await.expect("the server runs") });
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let ca = file("ca.pem").map(|path| std::fs::read(path).expect("ca.pem"));
         Self { addr, ca }
     }
