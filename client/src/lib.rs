@@ -165,7 +165,7 @@ pub struct Operation {
     pub entity_id: String,
     pub revision: u64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct State {
     pub player_id: String,
     pub profile: Option<Player>,
@@ -182,6 +182,24 @@ pub struct State {
     /// How to join the running match, also after a restart of the game.
     pub current_match: Option<Match>,
     pub queued_since_ms: Option<i64>,
+    /// How the last match ended, until the next one opens or a day is over.
+    pub last_match: Option<Ended>,
+}
+/// How a match ended for this player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub match_id: String,
+    /// `Won` holds the index of the winning team, to compare with `own_team`.
+    pub outcome: host::Outcome,
+    pub own_team: u32,
+    pub ended_ms: i64,
+    /// Before and after the match.
+    pub rating: Option<(i32, i32)>,
+    pub credit: Option<(u32, u32)>,
+    /// This player is held to have left the match.
+    pub left: bool,
+    /// Its server never reported a result; the outcome is `NoContest`.
+    pub host_lost: bool,
 }
 /// A computer player; `level` starts at 1 (weakest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -702,7 +720,27 @@ fn state(v: pb::ClientState) -> State {
         match_id: nonempty(v.match_id),
         current_match: v.current_match.and_then(match_info),
         queued_since_ms: (v.queued_since_ms > 0).then_some(v.queued_since_ms),
+        last_match: v.last_match.and_then(ended),
     }
+}
+/// `None` for an outcome this version does not know.
+fn ended(v: pb::MatchEnded) -> Option<Ended> {
+    let outcome = match pb::MatchOutcome::try_from(v.outcome).ok()? {
+        pb::MatchOutcome::TeamWon => host::Outcome::Won(v.winning_team),
+        pb::MatchOutcome::Draw => host::Outcome::Draw,
+        pb::MatchOutcome::NoContest => host::Outcome::NoContest,
+        pb::MatchOutcome::Unspecified => return None,
+    };
+    Some(Ended {
+        match_id: v.match_id,
+        outcome,
+        own_team: v.own_team,
+        ended_ms: v.ended_ms,
+        rating: v.rating_before.zip(v.rating_after),
+        credit: v.credit_before.zip(v.credit_after),
+        left: v.left,
+        host_lost: v.host_lost,
+    })
 }
 /// `None` for a mode this version does not know.
 fn match_info(v: pb::MatchEvent) -> Option<Match> {

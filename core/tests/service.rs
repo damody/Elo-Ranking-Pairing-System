@@ -331,8 +331,17 @@ async fn a_restart_in_the_middle_of_a_match_loses_nothing() {
     let mut ratings = Vec::new();
     for name in ["left", "right"] {
         let mut client = Client::connect(server.options(name)).await.unwrap();
-        let profile = client.get_state().await.unwrap().profile.unwrap();
-        ratings.push(profile.rating_one_v_one);
+        let state = client.get_state().await.unwrap();
+        let rating = state.profile.unwrap().rating_one_v_one;
+        ratings.push(rating);
+        // Kept through the second restart, each with their own numbers.
+        let last = state.last_match.expect("the result is gone");
+        assert_eq!(last.match_id, launch.match_id);
+        assert_eq!(last.outcome, Outcome::Won(0));
+        assert_eq!(last.own_team == 0, rating > 1000);
+        assert_eq!(last.rating, Some((1000, rating)));
+        assert_eq!(last.credit, Some((100, 100)));
+        assert!(!last.left && !last.host_lost);
     }
     ratings.sort();
     assert_eq!(ratings, [980, 1020]);
