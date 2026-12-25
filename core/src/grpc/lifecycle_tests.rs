@@ -466,6 +466,61 @@ fn an_endless_match_is_ended() {
         .any(|c| c.cancel_match_id == match_id.to_string()));
     game.check();
 }
+/// The only machine never answers: nobody is punished, and after a minute everybody is back in
+/// the queue with the time they had already waited.
+#[test]
+fn players_are_not_held_longer_than_a_minute_by_a_machine_that_does_not_answer() {
+    let (mut game, server) = Game::with_server(ErpsConfig::default(), 5);
+    game.solos(10, QueueMode::FiveVsFive);
+    let party = *game.state.tickets.keys().next().unwrap();
+    let player = game.state.parties[&party].leader;
+    let since = game.state.tickets[&party].enqueued_at;
+    let (sender, mut events) = tokio::sync::broadcast::channel(64);
+    game.state.events.insert(player, sender);
+    game.tick();
+    assert!(game.state.client_state(player).proposal_deadline_ms > 0);
+    while events.try_recv().is_ok() {}
+    game.accept_all();
+    let mut opening = || {
+        let mut told = 0;
+        while let Ok(sent) = events.try_recv() {
+            if let Some(pb::client_event::Event::State(state)) = &sent.event {
+                assert!(!state.proposal_id.is_empty() && state.proposal_deadline_ms == 0);
+                told += 1;
+            }
+        }
+        told
+    };
+    assert_eq!(opening(), 1, "everybody accepted");
+    game.wait(21_000);
+    assert_eq!(opening(), 1, "another try");
+    assert_eq!(game.launches(server).len(), 1);
+    game.wait(37_000);
+    assert_eq!(game.launches(server).len(), 1);
+    assert!(!game.state.proposals.is_empty());
+    game.wait(3_000);
+    assert!(game.state.proposals.is_empty(), "61 seconds");
+    let ticket = &game.state.tickets[&party];
+    assert_eq!(ticket.enqueued_at, since);
+    assert_eq!(game.state.client_state(player).profile.unwrap().credit, 100);
+    game.check();
+}
+/// Seen once on a fully loaded machine. Trying again and again would never open the match.
+#[test]
+fn a_machine_that_needs_28_seconds_opens_the_match_at_the_second_try() {
+    let (mut game, server) = Game::with_server(ErpsConfig::default(), 5);
+    game.solos(10, QueueMode::FiveVsFive);
+    game.tick();
+    game.accept_all();
+    game.wait(20_000);
+    game.launches(server);
+    game.wait(11_000);
+    let second = game.launches(server).remove(0);
+    game.wait(28_000);
+    let id = game.publish(server, &second);
+    assert!(game.state.match_access.contains_key(&id));
+    game.check();
+}
 #[test]
 fn a_late_ready_after_giving_up_is_answered_with_a_cancellation() {
     let (mut game, server) = Game::with_server(ErpsConfig::default(), 5);
@@ -1372,6 +1427,7 @@ fn a_thousand_matches_leave_nothing_behind() {
                 + s.launch_attempts.len()
                 + s.launch_deadlines.len()
                 + s.placement_waiting.len()
+                + s.placement_deadlines.len()
                 + s.proposal_tickets.len()
                 + s.match_access.len()
                 + s.lost_matches.len()

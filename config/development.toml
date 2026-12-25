@@ -10,7 +10,8 @@ control_queue_capacity = 1024
 batch_window_ms = 0
 
 ready_timeout_seconds = 15
-placement_timeout_seconds = 45
+placement_timeout_seconds = 20
+placement_total_seconds = 60
 disconnect_grace_seconds = 30
 heartbeat_interval_seconds = 2
 unhealthy_after_missed = 3

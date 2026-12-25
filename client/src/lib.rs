@@ -163,6 +163,8 @@ pub struct State {
     pub credit_suspended_until_ms: Option<i64>,
     pub queue_mode: Option<QueueMode>,
     pub allowed_regions: Vec<String>,
+    /// Until when to accept. `None` with a `proposal_id`: everybody accepted, and a machine is
+    /// opening the match or being looked for, which can take about a minute.
     pub proposal_deadline_ms: Option<i64>,
     pub party: Option<Party>,
     pub ticket_id: Option<String>,

@@ -166,6 +166,13 @@ async fn real_grpc_party_ready_launch_and_endpoint() {
         })
         .await
         .unwrap();
+    // That the match is being opened is all the players hear until it is ready.
+    let told = timeout(Duration::from_secs(3), ae.next()).await.unwrap();
+    let Some(Ok(erps_client::Event::State(state))) = told else {
+        panic!("expected the state")
+    };
+    assert!(state.proposal_id.is_some() && state.proposal_deadline_ms.is_none());
+    assert!(state.match_id.is_none() && state.current_match.is_none());
     assert!(timeout(Duration::from_millis(100), ae.next())
         .await
         .is_err());

@@ -91,8 +91,12 @@ pub(super) struct AuthorityState {
     pub(super) launches: BTreeMap<MatchId, (ServerId, ProposalId)>,
     pub(super) launch_of: BTreeMap<ProposalId, MatchId>,
     pub(super) launch_attempts: BTreeMap<ProposalId, u32>,
-    pub(super) launch_deadlines: BTreeMap<MatchId, u64>,
-    pub(super) placement_waiting: BTreeMap<ProposalId, u64>,
+    /// When a server was asked to open a match, and until when it may take.
+    pub(super) launch_deadlines: BTreeMap<MatchId, (u64, u64)>,
+    /// Accepted proposals that no server is working on.
+    pub(super) placement_waiting: BTreeSet<ProposalId>,
+    /// Until when accepted proposals may look for a server, over all tries.
+    pub(super) placement_deadlines: BTreeMap<ProposalId, u64>,
     pub(super) proposal_tickets: BTreeMap<ProposalId, Vec<(PartyId, TicketRecord)>>,
     pub(super) match_access: BTreeMap<MatchId, MatchAccess>,
     /// Running matches whose server is gone, and when they end without a result.
@@ -164,7 +168,8 @@ impl AuthorityState {
             launch_of: BTreeMap::new(),
             launch_attempts: BTreeMap::new(),
             launch_deadlines: BTreeMap::new(),
-            placement_waiting: BTreeMap::new(),
+            placement_waiting: BTreeSet::new(),
+            placement_deadlines: BTreeMap::new(),
             proposal_tickets: BTreeMap::new(),
             match_access: BTreeMap::new(),
             lost_matches: BTreeMap::new(),
@@ -904,7 +909,9 @@ impl AuthorityState {
                 (None, Some(id)) => self.proposal_regions(id).into_iter().collect(),
                 (None, None) => Vec::new(),
             },
-            proposal_deadline_ms: proposal.map_or(0, |proposal| proposal.deadline as i64),
+            proposal_deadline_ms: proposal
+                .filter(|proposal| proposal.state == ProposalState::AwaitingAccept)
+                .map_or(0, |proposal| proposal.deadline as i64),
             current_match: self.current_match(player),
             queued_since_ms: ticket.map_or(0, |ticket| ticket.queued_since_ms as i64),
             blocked_players: self
@@ -1355,6 +1362,7 @@ impl AuthorityState {
                 if self.launch(proposal_id).is_err() {
                     self.wait_for_server(proposal_id);
                 }
+                self.emit_proposal_state(proposal_id);
                 self.metrics
                     .placement_us
                     .observe(started.elapsed().as_micros() as u64);
@@ -1372,6 +1380,7 @@ impl AuthorityState {
             self.withdraw_launch(match_id);
         }
         self.launch_attempts.remove(&proposal_id);
+        self.placement_deadlines.remove(&proposal_id);
         self.placement_waiting.remove(&proposal_id);
         self.claims.release(&proposal.tickets);
         self.match_again = true;
@@ -1547,14 +1556,21 @@ impl AuthorityState {
                 },
             );
         }
-        *self.launch_attempts.entry(proposal_id).or_default() += 1;
+        let now = self.now_ms();
+        let usual = now.saturating_add(self.config.placement_timeout_seconds * 1000);
+        let last = self.placement_deadline(proposal_id);
+        let attempts = self.launch_attempts.entry(proposal_id).or_default();
+        *attempts += 1;
+        // A server that does not answer at first is given up soon. If the others are no faster
+        // they are just busy, and starting all over would only take longer.
+        let deadline = if *attempts == 1 {
+            usual
+        } else {
+            usual.max(last)
+        };
         self.launches.insert(match_id, (server_id, proposal_id));
         self.launch_of.insert(proposal_id, match_id);
-        self.launch_deadlines.insert(
-            match_id,
-            self.now_ms()
-                .saturating_add(self.config.placement_timeout_seconds * 1000),
-        );
+        self.launch_deadlines.insert(match_id, (now, deadline));
         Ok(match_id)
     }
     /// Takes back a match that no player has joined yet.
@@ -1580,19 +1596,29 @@ impl AuthorityState {
             self.server_rest_until.insert(server_id, until);
         }
         self.wait_for_server(proposal_id);
+        self.emit_proposal_state(proposal_id);
+    }
+    fn placement_deadline(&mut self, proposal_id: ProposalId) -> u64 {
+        let until = self
+            .now_ms()
+            .saturating_add(self.config.placement_total_seconds * 1000);
+        *self.placement_deadlines.entry(proposal_id).or_insert(until)
+    }
+    /// Tells the players that everybody accepted and a server is being looked for.
+    fn emit_proposal_state(&self, proposal_id: ProposalId) {
+        if let Some(proposal) = self.proposals.get(&proposal_id) {
+            for player in proposal.responses.keys() {
+                self.emit_state(*player);
+            }
+        }
     }
     /// Starts the match as soon as a server is free, or cancels it after a while.
     fn wait_for_server(&mut self, proposal_id: ProposalId) {
         let attempts = self.launch_attempts.get(&proposal_id).copied().unwrap_or(0);
-        if attempts >= LAUNCH_ATTEMPTS {
+        if attempts >= LAUNCH_ATTEMPTS || self.now_ms() >= self.placement_deadline(proposal_id) {
             return self.cancel_proposal(proposal_id, true);
         }
-        let deadline = self
-            .now_ms()
-            .saturating_add(self.config.placement_timeout_seconds * 1000);
-        self.placement_waiting
-            .entry(proposal_id)
-            .or_insert(deadline);
+        self.placement_waiting.insert(proposal_id);
         if attempts > 0 && self.launch(proposal_id).is_ok() {
             self.placement_waiting.remove(&proposal_id);
         }
@@ -1706,8 +1732,7 @@ impl AuthorityState {
     ) {
         let now = self.now_ms();
         let (server_id, proposal_id) = self.launches[&match_id];
-        if let Some(deadline) = self.launch_deadlines.remove(&match_id) {
-            let started_at = deadline.saturating_sub(self.config.placement_timeout_seconds * 1000);
+        if let Some((started_at, _)) = self.launch_deadlines.remove(&match_id) {
             self.metrics
                 .launch_us
                 .observe(now.saturating_sub(started_at).saturating_mul(1000));
@@ -2165,6 +2190,7 @@ impl AuthorityState {
         self.claims.release(&proposal.tickets);
         self.launch_of.remove(&proposal_id);
         self.launch_attempts.remove(&proposal_id);
+        self.placement_deadlines.remove(&proposal_id);
         self.launch_deadlines.remove(&match_id);
         self.proposal_tickets.remove(&proposal_id);
         self.match_access.remove(&match_id);
@@ -2286,7 +2312,10 @@ impl AuthorityState {
         let waiting: Vec<_> = self
             .placement_waiting
             .iter()
-            .map(|(id, deadline)| (*id, now > *deadline))
+            .map(|id| {
+                let deadline = self.placement_deadlines.get(id);
+                (*id, deadline.is_none_or(|deadline| now > *deadline))
+            })
             .collect();
         for (proposal_id, overdue) in waiting {
             if self.launch(proposal_id).is_ok() {
@@ -2328,7 +2357,7 @@ impl AuthorityState {
         let overdue: Vec<_> = self
             .launch_deadlines
             .iter()
-            .filter(|(_, deadline)| now > **deadline)
+            .filter(|(_, (_, deadline))| now > *deadline)
             .map(|(id, _)| *id)
             .collect();
         for match_id in overdue {

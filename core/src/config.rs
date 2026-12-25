@@ -23,7 +23,11 @@ pub struct ErpsConfig {
     pub elo_provisional_matches: u32,
     pub elo_maximum_match_delta: i32,
     pub ready_timeout_seconds: u64,
+    /// How long the first server asked may take to open a match.
     pub placement_timeout_seconds: u64,
+    /// How long an accepted match looks for a server, over all tries. A server that is asked
+    /// late still gets the time above.
+    pub placement_total_seconds: u64,
     pub disconnect_grace_seconds: u64,
     pub reject_credit_penalty: u8,
     pub timeout_credit_penalty: u8,
@@ -120,8 +124,10 @@ impl Default for ErpsConfig {
             elo_provisional_matches: 10,
             elo_maximum_match_delta: 40,
             ready_timeout_seconds: 15,
-            // Opening a match took 28 seconds on a fully loaded machine, 4 to 7 otherwise.
-            placement_timeout_seconds: 45,
+            // Usually it takes one or two seconds. On a fully loaded machine 28 were seen, which
+            // the second try leaves room for.
+            placement_timeout_seconds: 20,
+            placement_total_seconds: 60,
             disconnect_grace_seconds: 30,
             reject_credit_penalty: 2,
             timeout_credit_penalty: 5,
@@ -228,6 +234,7 @@ impl ErpsConfig {
             ("elo_step_seconds", self.elo_step_seconds),
             ("ready_timeout_seconds", self.ready_timeout_seconds),
             ("placement_timeout_seconds", self.placement_timeout_seconds),
+            ("placement_total_seconds", self.placement_total_seconds),
             ("disconnect_grace_seconds", self.disconnect_grace_seconds),
             (
                 "credit_suspension_base_seconds",
