@@ -109,7 +109,18 @@ impl CoreHandle {
             let batch_window = std::time::Duration::from_millis(config.batch_window_ms);
             let mut state = AuthorityState::new(config, actor_metrics);
             state.id_epoch = id_epoch;
-            let running = actor_profiles.open_matches();
+            let mut running = actor_profiles.open_matches();
+            if !state.config.resume_matches && !running.is_empty() {
+                let closed: Vec<_> = running.drain(..).map(|record| record.id).collect();
+                tracing::info!(matches = closed.len(), "matches of the last run are over");
+                let over = crate::profile::Changes {
+                    closed,
+                    ..Default::default()
+                };
+                if let Err(error) = actor_profiles.commit(&over).await {
+                    tracing::error!(%error, "matches of the last run could not be closed");
+                }
+            }
             let mut playing = BTreeMap::new();
             for player in running.iter().flat_map(|record| record.parties.keys()) {
                 while !playing.contains_key(player) {

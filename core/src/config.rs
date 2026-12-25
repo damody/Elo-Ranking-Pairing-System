@@ -50,6 +50,9 @@ pub struct ErpsConfig {
     pub server_classes: BTreeMap<String, ServerClassPolicy>,
     /// Journal of ratings, credit and running matches. Without it a restart forgets them.
     pub state_path: Option<String>,
+    /// Whether matches that ran when the server stopped go on when it is back. Without it they
+    /// are over without a result, for a computer where everything is closed together.
+    pub resume_matches: bool,
     /// How player tokens are checked when no token map is configured.
     pub player_auth: PlayerAuth,
     /// Where `player_auth = "account"` keeps the accounts, and the key without which that file
@@ -168,6 +171,7 @@ impl Default for ErpsConfig {
             five_v_five_relax_seconds: 0,
             five_v_five_rating_basis: Default::default(),
             leave_credit_penalty: 10,
+            resume_matches: true,
             leaver_team_loss_scale: 0.5,
             lost_match_seconds: 120,
             maximum_match_seconds: 3 * 3600,

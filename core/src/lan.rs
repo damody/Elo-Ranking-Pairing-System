@@ -138,6 +138,19 @@ pub fn setup(folder: &Path, address: Ipv4Addr) -> anyhow::Result<Setup> {
     })
 }
 
+impl Setup {
+    /// For somebody trying the game alone, who closes everything whenever they like: that must
+    /// neither leave a match behind nor cost them credit.
+    pub fn practice(&mut self) {
+        let config = &mut self.config;
+        config.resume_matches = false;
+        config.minimum_credit = 0;
+        config.reject_credit_penalty = 0;
+        config.timeout_credit_penalty = 0;
+        config.leave_credit_penalty = 0;
+    }
+}
+
 /// Lets every machine in that knows the secret, whatever ID it gives itself.
 pub struct OneSecret(String);
 impl ServerTokenValidator for OneSecret {

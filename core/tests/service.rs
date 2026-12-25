@@ -1121,3 +1121,44 @@ async fn a_match_that_died_with_the_server_ends_soon_and_its_players_hear_of_it(
     );
     queued.await.unwrap();
 }
+/// The same where matches are not meant to go on: nobody ever hears of the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn matches_of_the_last_run_can_be_over_at_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let config = |resume_matches| ErpsConfig {
+        state_path: Some(folder.path().join("state.jsonl").display().to_string()),
+        resume_matches,
+        ..Default::default()
+    };
+    for round in 0..3 {
+        let server = Server::start(config(false)).await;
+        let (_host, mut launches) = server.host(1).await;
+        let mut joining = Vec::new();
+        for name in ["left", "right"] {
+            let (mut client, mut events) = queued(&server, name, QueueMode::OneVsOne).await;
+            joining.push(tokio::spawn(async move {
+                into_match(&mut client, &mut events).await;
+            }));
+        }
+        let launch = next_launch(&mut launches).await;
+        let tokens = tokens(&launch);
+        _host
+            .publish(&launch.match_id, "game", tokens)
+            .await
+            .unwrap();
+        for task in joining {
+            task.await
+                .unwrap_or_else(|_| panic!("no match in round {round}"));
+        }
+        server.stop().await;
+    }
+    // Not even a server that resumes matches finds one now.
+    let server = Server::start(config(false)).await;
+    server.stop().await;
+    let server = Server::start(config(true)).await;
+    let mut client = Client::connect(server.options("left")).await.unwrap();
+    let state = client.get_state().await.unwrap();
+    assert!(state.match_id.is_none());
+    let profile = state.profile.unwrap();
+    assert_eq!((profile.rating_one_v_one, profile.credit), (1000, 100));
+}
