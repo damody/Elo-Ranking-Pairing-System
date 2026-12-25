@@ -22,6 +22,8 @@ const CACHED_REQUESTS: usize = 64;
 const SESSIONS_PER_PLAYER: usize = 8;
 /// Servers asked to run one match before its players return to the queue.
 const LAUNCH_ATTEMPTS: u32 = 3;
+/// How long a returned server may take to report a match that ended while it was away.
+const LATE_RESULT_MS: u64 = 15_000;
 const SWEEP_INTERVAL_MS: u64 = 10_000;
 
 #[derive(Clone)]
@@ -1813,15 +1815,20 @@ impl AuthorityState {
         let deadline = now.saturating_add(self.config.lost_match_seconds.saturating_mul(1000));
         self.lost_matches.entry(match_id).or_insert(deadline);
     }
-    /// The server is back: its matches that still run are no longer lost.
+    /// The server is back: its matches that still run are no longer lost. The others can only
+    /// have ended, and it has little time left to say how.
     pub(super) fn recover_matches(&mut self, server_id: ServerId) {
+        let soon = self.now_ms().saturating_add(LATE_RESULT_MS);
         let instances = self.registry.servers.get(&server_id).map(|s| &s.instances);
         let launches = &self.launches;
-        self.lost_matches.retain(|match_id, _| {
-            launches.get(match_id).map(|launch| launch.0) != Some(server_id)
-                || !instances
-                    .and_then(|instances| instances.get(match_id))
-                    .is_some_and(|instance| instance.state == InstanceState::Running)
+        self.lost_matches.retain(|match_id, deadline| {
+            if launches.get(match_id).map(|launch| launch.0) != Some(server_id) {
+                return true;
+            }
+            *deadline = soon.min(*deadline);
+            !instances
+                .and_then(|instances| instances.get(match_id))
+                .is_some_and(|instance| instance.state == InstanceState::Running)
         });
     }
     /// After a full report from a server: running matches it no longer knows are lost.
@@ -2184,6 +2191,14 @@ impl AuthorityState {
                 };
                 party.revision = party.revision.saturating_add(1);
                 self.emit_party(party_id);
+            }
+        }
+        // Parties were told above. After a restart there are none, and players may have left
+        // theirs during the match.
+        for player in proposal.responses.keys() {
+            let party = self.player_party.get(player);
+            if !party.is_some_and(|party| proposal.parties.values().any(|p| p == party)) {
+                self.emit_state(*player);
             }
         }
         let _ = crate::placement::release(&mut self.registry, server_id, match_id);

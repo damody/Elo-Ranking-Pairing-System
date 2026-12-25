@@ -1023,7 +1023,8 @@ async fn a_player_whose_connection_died_silently_still_hears_of_the_match() {
             }
         }
     };
-    let proposal = timeout(LONG, found)
+    // Noticed after 20 seconds at worst.
+    let proposal = timeout(2 * LONG, found)
         .await
         .expect("the player heard nothing");
     phone.accept_match(proposal).await.unwrap();
@@ -1061,4 +1062,62 @@ async fn a_player_who_is_gone_without_a_word_is_not_put_into_a_match() {
     };
     let found = timeout(Duration::from_secs(2), found).await;
     assert!(found.is_err(), "matched with somebody who is not there");
+}
+
+/// Everything was closed in the middle of a match and opened again, as on a computer that runs
+/// server, matches and game.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_match_that_died_with_the_server_ends_soon_and_its_players_hear_of_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let config = || ErpsConfig {
+        state_path: Some(folder.path().join("state.jsonl").display().to_string()),
+        ..Default::default()
+    };
+    let server = Server::start(config()).await;
+    let (host, mut launches) = server.host(1).await;
+    let mut joining = Vec::new();
+    for name in ["left", "right"] {
+        let (mut client, mut events) = queued(&server, name, QueueMode::OneVsOne).await;
+        joining.push(tokio::spawn(async move {
+            into_match(&mut client, &mut events).await;
+        }));
+    }
+    let launch = next_launch(&mut launches).await;
+    let tokens = tokens(&launch);
+    host.publish(&launch.match_id, "game", tokens)
+        .await
+        .unwrap();
+    for task in joining {
+        task.await.unwrap();
+    }
+    drop((host, launches));
+    server.stop().await;
+
+    let server = Server::start(config()).await;
+    let mut client = Client::connect(server.options("left")).await.unwrap();
+    let mut events = client.events().await.unwrap();
+    let before = client.get_state().await.unwrap();
+    assert_eq!(before.match_id, Some(launch.match_id));
+    let _host = server.host(1).await;
+    let over = async {
+        while let Some(event) = events.next().await {
+            if matches!(event, Ok(Event::State(state)) if state.match_id.is_none()) {
+                return;
+            }
+        }
+        panic!("the events ended")
+    };
+    let over = timeout(Duration::from_secs(30), over).await;
+    over.expect("the player still waits for a match that is gone");
+    let profile = client.get_state().await.unwrap().profile.unwrap();
+    assert_eq!((profile.rating_one_v_one, profile.credit), (1000, 100));
+    let party = client.create_party("Again").await.unwrap();
+    let regions = ["tw".to_owned()];
+    let queued = client.enqueue(
+        party.entity_id,
+        party.revision,
+        QueueMode::OneVsOne,
+        regions,
+    );
+    queued.await.unwrap();
 }
