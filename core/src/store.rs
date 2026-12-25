@@ -265,10 +265,6 @@ impl Data {
             lines += 1;
             out.write_all(b"\n")
         };
-        let now = crate::clock::Clock::system().now_ms();
-        for profile in self.profiles.values_mut() {
-            profile.last_match.take_if(|last| !last.recent(now));
-        }
         for (player, profile) in &self.profiles {
             step(Changes {
                 profiles: BTreeMap::from([(*player, profile.clone())]),
@@ -325,8 +321,7 @@ impl PlayerProfileProvider for FileStore {
         // Written down outside of the lock, the authority waits for it.
         let profiles = self.inner.data.lock().profiles.clone();
         let mut out = Vec::new();
-        for (player, mut profile) in profiles {
-            profile.last_match = None;
+        for (player, profile) in profiles {
             let step = Changes {
                 profiles: BTreeMap::from([(player, profile)]),
                 ..Default::default()

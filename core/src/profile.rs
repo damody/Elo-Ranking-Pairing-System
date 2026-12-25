@@ -65,42 +65,6 @@ pub struct PlayerProfile {
     /// Players this one does not want on their team.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<Blocked>,
-    /// Kept for [`LAST_MATCH_MS`] at most, or until the next one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_match: Option<LastMatch>,
-}
-/// How long a player can still be told how their last match ended.
-pub const LAST_MATCH_MS: u64 = 24 * 60 * 60 * 1000;
-/// How a match ended for one player.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LastMatch {
-    pub id: MatchId,
-    pub mode: QueueMode,
-    pub result: LastResult,
-    pub own_team: u32,
-    pub ended_at_ms: u64,
-    pub rating_before: i32,
-    pub rating_after: i32,
-    pub credit_before: u8,
-    pub credit_after: u8,
-    /// Held to have left it.
-    pub left: bool,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LastResult {
-    Won {
-        team: u32,
-    },
-    Draw,
-    NoContest,
-    /// Its server never reported a result.
-    HostLost,
-}
-impl LastMatch {
-    pub fn recent(&self, now: u64) -> bool {
-        now.saturating_sub(self.ended_at_ms) < LAST_MATCH_MS
-    }
 }
 impl Default for PlayerProfile {
     fn default() -> Self {
@@ -116,7 +80,6 @@ impl Default for PlayerProfile {
             completed_since_credit_recovery: 0,
             credit_suspended_until_ms: 0,
             blocked: Vec::new(),
-            last_match: None,
         }
     }
 }

@@ -10,7 +10,7 @@ use crate::{
         bot_fill::{self, Bot, BotFillPolicy},
         engine, Candidate, MatchPolicy,
     },
-    profile::{Changes, LastMatch, LastResult, MatchRecord},
+    profile::{Changes, MatchRecord},
     rating::{self, RatingPolicy, Side},
 };
 
@@ -58,39 +58,6 @@ pub(super) enum Outcome {
     },
     /// No rating changes; only those who caused it, if anybody, lose credit.
     NoContest { leavers: BTreeSet<PlayerId> },
-    /// The same, because nobody will ever report a result.
-    HostLost,
-}
-
-impl Outcome {
-    /// What to tell the players later.
-    fn result(&self, proposal: &Proposal) -> LastResult {
-        let won = |team: Option<usize>| {
-            team.map_or(LastResult::Draw, |team| LastResult::Won {
-                team: team as u32,
-            })
-        };
-        match self {
-            Self::Teams { winner, .. } => won(*winner),
-            Self::NoContest { .. } => LastResult::NoContest,
-            Self::HostLost => LastResult::HostLost,
-            Self::Ranks(ranks) => {
-                // A team of bots has nobody to rank, and so is the last.
-                let rank = |team: &Vec<PlayerId>| {
-                    let best = team.iter().filter_map(|player| ranks.get(player)).min();
-                    best.copied().unwrap_or(u8::MAX)
-                };
-                let teams: Vec<_> = proposal.teams.iter().map(rank).collect();
-                let best = teams.iter().min();
-                let mut first = teams
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, rank)| Some(*rank) == best);
-                let winner = first.next().map(|(team, _)| team);
-                won(winner.filter(|_| first.next().is_none()))
-            }
-        }
-    }
 }
 
 pub(super) struct AuthorityState {
@@ -138,7 +105,6 @@ pub(super) struct AuthorityState {
     pub(super) lost_matches: BTreeMap<MatchId, u64>,
     /// Players somebody does not want on their own team.
     pub(super) blocked: BTreeMap<PlayerId, Vec<crate::profile::Blocked>>,
-    pub(super) last_match: BTreeMap<PlayerId, LastMatch>,
     pub(super) credit: BTreeMap<PlayerId, u8>,
     pub(super) recent_credit_violations: BTreeMap<PlayerId, u32>,
     pub(super) credit_suspended_until: BTreeMap<PlayerId, u64>,
@@ -210,7 +176,6 @@ impl AuthorityState {
             match_access: BTreeMap::new(),
             lost_matches: BTreeMap::new(),
             blocked: BTreeMap::new(),
-            last_match: BTreeMap::new(),
             credit: BTreeMap::new(),
             recent_credit_violations: BTreeMap::new(),
             credit_suspended_until: BTreeMap::new(),
@@ -456,9 +421,6 @@ impl AuthorityState {
             if !profile.blocked.is_empty() {
                 self.blocked.insert(player, profile.blocked);
             }
-            if let Some(last) = profile.last_match {
-                self.last_match.insert(player, last);
-            }
         }
     }
     /// The player behind a session token; also notes that they are still around.
@@ -597,7 +559,6 @@ impl AuthorityState {
         self.request_cache.remove(&player);
         self.credit.remove(&player);
         self.blocked.remove(&player);
-        self.last_match.remove(&player);
         self.versions.remove(&player);
         self.recent_credit_violations.remove(&player);
         self.credit_suspended_until.remove(&player);
@@ -738,7 +699,6 @@ impl AuthorityState {
                 .copied()
                 .unwrap_or(0),
             blocked: self.blocked.get(&player).cloned().unwrap_or_default(),
-            last_match: self.last_match.get(&player).cloned(),
         }
     }
     /// Adds or removes a player nobody else learns about; matching keeps the two on
@@ -966,32 +926,7 @@ impl AuthorityState {
                     label: entry.label.clone(),
                 })
                 .collect(),
-            last_match: self.last_match_view(player),
         }
-    }
-    fn last_match_view(&self, player: PlayerId) -> Option<pb::MatchEnded> {
-        let last = self.last_match.get(&player)?;
-        if !last.recent(self.now_ms()) {
-            return None;
-        }
-        let (outcome, winning_team) = match last.result {
-            LastResult::Won { team } => (pb::MatchOutcome::TeamWon, team),
-            LastResult::Draw => (pb::MatchOutcome::Draw, 0),
-            LastResult::NoContest | LastResult::HostLost => (pb::MatchOutcome::NoContest, 0),
-        };
-        Some(pb::MatchEnded {
-            match_id: last.id.to_string(),
-            outcome: outcome as i32,
-            winning_team,
-            ended_ms: last.ended_at_ms as i64,
-            rating_before: Some(last.rating_before),
-            rating_after: Some(last.rating_after),
-            credit_before: Some(last.credit_before.into()),
-            credit_after: Some(last.credit_after.into()),
-            left: last.left,
-            host_lost: last.result == LastResult::HostLost,
-            own_team: last.own_team,
-        })
     }
 
     // ---- matching -----------------------------------------------------------------------
@@ -1854,9 +1789,6 @@ impl AuthorityState {
         for player in players {
             self.player_match.insert(player, match_id);
             self.player_proposal.remove(&player);
-            if self.last_match.remove(&player).is_some() {
-                self.save_profile(player);
-            }
             if let Some(matched) = self.current_match(player) {
                 self.send(player, event(pb::client_event::Event::Matched(matched)));
             }
@@ -2165,7 +2097,12 @@ impl AuthorityState {
             self.lost_matches.remove(&match_id);
             return;
         };
-        self.settle(match_id, Outcome::HostLost);
+        self.settle(
+            match_id,
+            Outcome::NoContest {
+                leavers: BTreeSet::new(),
+            },
+        );
         self.tell_cancelled(server_id, match_id);
     }
     /// Parties to put back into the queue because somebody else let the match fall through.
@@ -2214,15 +2151,9 @@ impl AuthorityState {
         };
         let leavers = match &outcome {
             Outcome::Teams { leavers, .. } | Outcome::NoContest { leavers } => leavers.clone(),
-            Outcome::Ranks(_) | Outcome::HostLost => BTreeSet::new(),
+            Outcome::Ranks(_) => BTreeSet::new(),
         };
-        let (mode, result) = (proposal.mode, outcome.result(&proposal));
-        let before: Vec<_> = proposal
-            .responses
-            .keys()
-            .map(|player| (*player, self.rating(*player, mode), self.credit(*player)))
-            .collect();
-        if matches!(outcome, Outcome::NoContest { .. } | Outcome::HostLost) {
+        if matches!(outcome, Outcome::NoContest { .. }) {
             for player in &leavers {
                 self.penalize(*player, CreditCause::Left);
                 self.save_profile(*player);
@@ -2243,26 +2174,6 @@ impl AuthorityState {
                 }
                 self.save_profile(*player);
             }
-        }
-        for (player, rating_before, credit_before) in before {
-            let team = proposal
-                .teams
-                .iter()
-                .position(|team| team.contains(&player));
-            let last = LastMatch {
-                id: match_id,
-                mode,
-                result,
-                own_team: team.unwrap_or_default() as u32,
-                ended_at_ms: self.now_ms(),
-                rating_before,
-                rating_after: self.rating(player, mode),
-                credit_before,
-                credit_after: self.credit(player),
-                left: leavers.contains(&player),
-            };
-            self.last_match.insert(player, last);
-            self.save_profile(player);
         }
         for player in proposal.responses.keys() {
             self.player_match.remove(player);
@@ -2342,7 +2253,7 @@ impl AuthorityState {
                 (winner, &no_leavers)
             }
             Outcome::Teams { winner, leavers } => (*winner, leavers),
-            Outcome::NoContest { .. } | Outcome::HostLost => return false,
+            Outcome::NoContest { .. } => return false,
         };
         let basis = match mode {
             QueueMode::FiveVsFive => self.config.five_v_five_rating_basis,
