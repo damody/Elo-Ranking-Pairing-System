@@ -41,6 +41,7 @@ pub struct GameServer {
     pub mode_costs: BTreeMap<QueueMode, u32>,
     pub last_heartbeat: u64,
     pub health: Health,
+    /// Launches that failed since the last one that worked.
     pub failures: u32,
     pub instances: BTreeMap<MatchId, Instance>,
 }
@@ -192,7 +193,6 @@ impl Registry {
         id: ServerId,
         generation: ServerGeneration,
         now: u64,
-        used: u32,
     ) -> Result<(), ServerError> {
         let s = self
             .servers
@@ -202,7 +202,8 @@ impl Registry {
             return Err(ServerError::StaleGeneration);
         }
         s.last_heartbeat = now;
-        let authoritative_used = s
+        // Not what the machine says: its heartbeat may have crossed a launch or a result.
+        let used = s
             .instances
             .values()
             .filter(|instance| {
@@ -213,10 +214,7 @@ impl Registry {
             })
             .map(|instance| instance.cost)
             .sum::<u32>();
-        if used != authoritative_used {
-            s.failures = s.failures.saturating_add(1);
-        }
-        s.capacity_used = authoritative_used.min(s.capacity_total);
+        s.capacity_used = used.min(s.capacity_total);
         s.health = Health::Healthy;
         Ok(())
     }
@@ -378,7 +376,7 @@ mod tests {
         registry.register(server(id, 1), limits).unwrap();
         registry.register(server(id, 2), limits).unwrap();
         assert_eq!(
-            registry.heartbeat(id, ServerGeneration(1), 100, 0),
+            registry.heartbeat(id, ServerGeneration(1), 100),
             Err(ServerError::StaleGeneration)
         );
         assert_eq!(registry.servers[&id].generation, ServerGeneration(2));

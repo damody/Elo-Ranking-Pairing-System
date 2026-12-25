@@ -1841,7 +1841,7 @@ impl AuthorityState {
         }
         self.controls.insert(id, reply_stream.clone());
         match message {
-            Some(pb::server_control::Message::Heartbeat(heartbeat)) => {
+            Some(pb::server_control::Message::Heartbeat(_)) => {
                 let now = self.now_ms();
                 if let Some(server) = self.registry.servers.get_mut(&id) {
                     if server.health != Health::Healthy {
@@ -1857,7 +1857,7 @@ impl AuthorityState {
                     }
                 }
                 self.registry
-                    .heartbeat(id, generation, now, heartbeat.capacity_used)
+                    .heartbeat(id, generation, now)
                     .map_err(|error| Status::failed_precondition(error.to_string()))?;
                 self.recover_matches(id);
             }

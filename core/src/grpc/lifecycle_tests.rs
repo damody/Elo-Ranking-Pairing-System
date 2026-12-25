@@ -1295,6 +1295,26 @@ fn a_machine_that_works_again_is_forgiven() {
     game.publish(server, &launch);
     assert_eq!(game.state.registry.servers[&server].failures, 0);
 }
+/// A heartbeat that was on its way while the launch went out does not know the new match yet.
+#[test]
+fn a_heartbeat_that_crosses_a_launch_is_no_failure() {
+    let (mut game, server) = Game::with_server(ErpsConfig::default(), 2);
+    game.solos(10, QueueMode::FiveVsFive);
+    game.tick();
+    game.accept_all();
+    let launch = game.launches(server).remove(0);
+    let beat = pb::Heartbeat::default();
+    game.control(server, pb::server_control::Message::Heartbeat(beat));
+    let reject = pb::LaunchResult {
+        match_id: launch.match_id,
+        state: "rejected".into(),
+        ..Default::default()
+    };
+    game.control(server, pb::server_control::Message::LaunchResult(reject));
+    assert!(game.launches(server).is_empty());
+    game.wait(11_000);
+    assert_eq!(game.launches(server).len(), 1, "it rests only ten seconds");
+}
 /// The same people playing again and again must not leave anything behind.
 #[test]
 fn a_thousand_matches_leave_nothing_behind() {
