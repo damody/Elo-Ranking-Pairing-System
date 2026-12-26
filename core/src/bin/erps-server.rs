@@ -12,7 +12,7 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n       erps-server --new-key email|password|backup CONFIG_PATH\n       erps-server --check-backup BACKUP CONFIG_PATH\n       erps-server --restore-backup BACKUP CONFIG_PATH\n       erps-server --lan-test FOLDER [lan|ADDRESS][:PORT] [--practice] [--bots-after SECONDS]\n\n--new-key puts a new key into the accounts or backup key file; it is used from the next start on.\n--check-backup opens a backup completely and writes nothing.\n--restore-backup writes the accounts and ratings of a backup to the paths of the configuration. Stop the server and move the present files away first; it replaces nothing.\n--lan-test runs an encrypted server for this computer and its local network only. Certificates, accounts and mails are kept in the folder. With --practice nobody loses credit, and matches of the last run are over. --bots-after changes the 60 seconds after which bots fill a match.\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
+            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n       erps-server --new-key email|password|backup CONFIG_PATH\n       erps-server --check-backup BACKUP CONFIG_PATH\n       erps-server --restore-backup BACKUP CONFIG_PATH\n       erps-server --check-names LIST\n       erps-server --lan-test FOLDER [lan|ADDRESS][:PORT] [--practice] [--bots-after SECONDS]\n\n--new-key puts a new key into the accounts or backup key file; it is used from the next start on.\n--check-backup opens a backup completely and writes nothing.\n--restore-backup writes the accounts and ratings of a backup to the paths of the configuration. Stop the server and move the present files away first; it replaces nothing.\n--check-names reads names from the standard input, one per line, and prints those that LIST refuses.\n--lan-test runs an encrypted server for this computer and its local network only. Certificates, accounts and mails are kept in the folder. With --practice nobody loses credit, and matches of the last run are over. --bots-after changes the 60 seconds after which bots fill a match.\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
         );
         return Ok(());
     }
@@ -26,11 +26,14 @@ async fn main() -> anyhow::Result<()> {
         return new_key(&args[1..]);
     }
     #[cfg(feature = "accounts")]
-    #[cfg(feature = "accounts")]
     if let Some(command @ ("--check-backup" | "--restore-backup")) =
         args.first().map(String::as_str)
     {
         return restore(&args[1..], command == "--restore-backup");
+    }
+    #[cfg(feature = "accounts")]
+    if args.first().map(String::as_str) == Some("--check-names") {
+        return check_names(&args[1..]);
     }
     #[cfg(feature = "accounts")]
     if args.first().map(String::as_str) == Some("--lan-test") {
@@ -92,6 +95,26 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// To try a list of blocked names on names that must stay possible.
+#[cfg(feature = "accounts")]
+fn check_names(args: &[String]) -> anyhow::Result<()> {
+    let [path] = args else {
+        anyhow::bail!("expected: --check-names LIST");
+    };
+    anyhow::ensure!(std::path::Path::new(path).is_file(), "{path} is no file");
+    let list = erps_accounts::names::Blocklist::open(path.as_ref())?;
+    let (mut all, mut refused) = (0, 0);
+    for name in std::io::stdin().lines() {
+        let name = name?;
+        all += 1;
+        if list.check(&name).is_err() {
+            refused += 1;
+            println!("{name}");
+        }
+    }
+    eprintln!("{} words, {all} names, {refused} refused", list.len());
+    Ok(())
+}
 /// Says where the files are, never what is in them.
 #[cfg(feature = "accounts")]
 async fn lan_test(args: &[String]) -> anyhow::Result<()> {
@@ -257,7 +280,13 @@ async fn serve_accounts(
     )?;
     match &config.blocked_names_path {
         Some(path) => {
-            accounts.set_blocked_names(erps_accounts::names::Blocklist::open(path.as_ref())?);
+            let list = erps_accounts::names::Blocklist::open(path.as_ref())?;
+            if list.is_empty() {
+                eprintln!(
+                    "WARNING: {path} is missing or empty; players can call themselves anything"
+                );
+            }
+            accounts.set_blocked_names(list);
         }
         None => eprintln!("WARNING: no blocked_names_path; players can call themselves anything"),
     }

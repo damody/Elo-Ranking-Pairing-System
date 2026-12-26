@@ -1,5 +1,6 @@
 //! The name other players see. No two players have names that look the same.
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -43,7 +44,11 @@ fn is_mark(c: char) -> bool {
     matches!(c, '_' | '-' | '.' | '·' | '・')
 }
 fn width(c: char) -> usize {
-    if c.is_ascii() || c == '·' { 1 } else { 2 }
+    if c.is_ascii() || c == '·' {
+        1
+    } else {
+        2
+    }
 }
 /// Only scripts whose look-alikes [`key`] knows; Cyrillic and Greek letters would pass for
 /// English ones.
@@ -84,33 +89,98 @@ pub fn key(name: &str) -> String {
         })
         .collect()
 }
-/// Also without marks, so that a word cannot be hidden by dots between its letters.
+/// Also without marks, so that a word cannot be hidden by dots between its letters, and with the
+/// letters that some digits are typed for.
 fn bare(name: &str) -> String {
-    key(name).replace(['_', '-', '.', '·'], "")
+    let letters = |c| match c {
+        '3' => 'e',
+        '4' => 'a',
+        '5' => 's',
+        '7' => 't',
+        c => c,
+    };
+    key(name)
+        .replace(['_', '-', '.', '·'], "")
+        .chars()
+        .map(letters)
+        .collect()
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Lower,
+    Upper,
+    Chinese,
+    Bopomofo,
+    Other,
+}
+fn kind(c: char) -> Kind {
+    match c {
+        'a'..='z' => Kind::Lower,
+        'A'..='Z' => Kind::Upper,
+        '\u{3105}'..='\u{312f}' => Kind::Bopomofo,
+        c if c.is_alphabetic() => Kind::Chinese,
+        _ => Kind::Other,
+    }
+}
+/// The parts of a name that stand on their own: between spaces, marks and digits, where the
+/// script changes, and `BigGame` as a whole as well as `Big` and `Game`.
+fn parts(name: &str) -> Vec<String> {
+    let runs = |together: fn(Kind, Kind) -> bool| {
+        let mut runs = vec![String::new()];
+        let mut before = Kind::Other;
+        for c in name.chars() {
+            let now = kind(c);
+            if !together(before, now) {
+                runs.push(String::new());
+            }
+            if now != Kind::Other {
+                runs.last_mut().expect("never empty").push(c);
+            }
+            before = now;
+        }
+        runs
+    };
+    let mut parts = runs(|a, b| a == b || matches!((a, b), (Kind::Upper, Kind::Lower)));
+    parts.extend(runs(|a, b| {
+        let latin = |kind| matches!(kind, Kind::Lower | Kind::Upper);
+        a == b || (latin(a) && latin(b))
+    }));
+    parts.retain(|part| !part.is_empty());
+    parts.iter().map(|part| bare(part)).collect()
 }
 
 /// Words the operator does not want in names: a text file with one per line. `#` starts a
-/// comment, and `=word` only refuses the whole name. Read again whenever it was changed.
+/// comment. A plain word is refused anywhere, `~word` only where it stands on its own (for short
+/// words, which are part of harmless ones) and `=word` only as the whole name. Read again
+/// whenever it was changed, also when it was not there at first.
 #[derive(Default)]
 pub struct Blocklist {
     path: Option<PathBuf>,
     changed: Option<SystemTime>,
+    words: Words,
+}
+#[derive(Default)]
+struct Words {
     anywhere: Vec<String>,
-    whole: Vec<String>,
+    alone: HashSet<String>,
+    whole: HashSet<String>,
 }
 impl Blocklist {
+    /// Without the file nothing is refused until it is there; `is_empty` tells.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let mut list = Self {
             path: Some(path.to_path_buf()),
             ..Self::default()
         };
-        list.read().map_err(|error| {
-            anyhow::anyhow!("the list of blocked names {}: {error}", path.display())
-        })?;
+        if path.exists() {
+            list.read().map_err(|error| {
+                anyhow::anyhow!("the list of blocked names {}: {error}", path.display())
+            })?;
+        }
         Ok(list)
     }
     pub fn len(&self) -> usize {
-        self.anywhere.len() + self.whole.len()
+        self.words.anywhere.len() + self.words.alone.len() + self.words.whole.len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -118,37 +188,53 @@ impl Blocklist {
     /// Keeps the old words while the file cannot be read.
     pub fn refresh(&mut self) {
         let Some(path) = &self.path else { return };
-        let changed = std::fs::metadata(path).and_then(|file| file.modified()).ok();
-        if changed.is_some() && changed == self.changed {
+        let changed = std::fs::metadata(path)
+            .and_then(|file| file.modified())
+            .ok();
+        if changed == self.changed {
             return;
         }
         match self.read() {
             Ok(()) => tracing::info!(words = self.len(), "the list of blocked names was read"),
-            Err(error) => tracing::error!(%error, "the list of blocked names could not be read; the old one stays"),
+            Err(error) => {
+                tracing::error!(%error, "the list of blocked names could not be read; the old one stays");
+            }
         }
     }
     fn read(&mut self) -> std::io::Result<()> {
-        let Some(path) = &self.path else { return Ok(()) };
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
         let changed = std::fs::metadata(path)?.modified()?;
         let text = std::fs::read_to_string(path)?;
-        let (mut anywhere, mut whole) = (Vec::new(), Vec::new());
+        let mut words = Words::default();
         for line in text.trim_start_matches('\u{feff}').lines() {
-            let word = line.split('#').next().unwrap_or_default().trim();
-            let (list, word) = match word.strip_prefix('=') {
-                Some(word) => (&mut whole, bare(word)),
-                None => (&mut anywhere, bare(word)),
-            };
-            if !word.is_empty() {
-                list.push(word);
+            let line = line.split('#').next().unwrap_or_default().trim();
+            let word = bare(line.trim_start_matches(['=', '~']));
+            if word.is_empty() {
+                continue;
+            }
+            match line.as_bytes()[0] {
+                b'=' => drop(words.whole.insert(word)),
+                b'~' => drop(words.alone.insert(word)),
+                _ => words.anywhere.push(word),
             }
         }
-        (self.anywhere, self.whole, self.changed) = (anywhere, whole, Some(changed));
+        (self.words, self.changed) = (words, Some(changed));
         Ok(())
     }
     pub fn check(&self, name: &str) -> Result<(), Problem> {
-        let name = bare(name);
-        let blocked = self.whole.contains(&name) || self.anywhere.iter().any(|word| name.contains(word));
-        if blocked { Err(Problem::Blocked) } else { Ok(()) }
+        let whole = bare(name);
+        let words = &self.words;
+        let blocked = words.whole.contains(&whole)
+            || words.alone.contains(&whole)
+            || words.anywhere.iter().any(|word| whole.contains(word))
+            || parts(name).iter().any(|part| words.alone.contains(part));
+        if blocked {
+            Err(Problem::Blocked)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -169,9 +255,18 @@ mod tests {
             ("カイ", "力イ"),
             ("ガンダム", "ｶﾞﾝﾀﾞﾑ"),
         ] {
-            assert_eq!(key(&parse(one).unwrap()), key(&parse(other).unwrap()), "{one} {other}");
+            assert_eq!(
+                key(&parse(one).unwrap()),
+                key(&parse(other).unwrap()),
+                "{one} {other}"
+            );
         }
-        for (one, other) in [("玉子", "王子"), ("Date1", "Date2"), ("か", "が"), ("A_B", "AB")] {
+        for (one, other) in [
+            ("玉子", "王子"),
+            ("Date1", "Date2"),
+            ("か", "が"),
+            ("A_B", "AB"),
+        ] {
             assert_ne!(key(one), key(other));
         }
     }
@@ -187,11 +282,28 @@ mod tests {
         ] {
             assert_eq!(parse(text).as_deref(), Ok(name));
         }
-        for text in ["", " ", "a", "一二三四五六七八九", "abcdefghijklmnopq", &"a".repeat(500)] {
+        for text in [
+            "",
+            " ",
+            "a",
+            "一二三四五六七八九",
+            "abcdefghijklmnopq",
+            &"a".repeat(500),
+        ] {
             assert_eq!(parse(text), Err(Problem::Length), "{text}");
         }
         // Cyrillic a, a zero-width space, right-to-left override, an emoji, accents, only marks.
-        for text in ["T\u{430}mako", "玉\u{200b}子", "玉\u{202e}子", "玉子😀", "te\u{301}st", "a  b", "...", "a\nb", "玉子<b>"] {
+        for text in [
+            "T\u{430}mako",
+            "玉\u{200b}子",
+            "玉\u{202e}子",
+            "玉子😀",
+            "te\u{301}st",
+            "a  b",
+            "...",
+            "a\nb",
+            "玉子<b>",
+        ] {
             assert_eq!(parse(text), Err(Problem::Characters), "{text:?}");
         }
     }
@@ -199,11 +311,31 @@ mod tests {
     fn the_list_of_the_operator_can_change_at_any_time() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("blocked.txt");
-        assert!(Blocklist::open(&path).is_err());
-        std::fs::write(&path, "\u{feff}# words\r\nTurnip  # a vegetable\r\n=Ham\r\n大頭菜\r\n\r\n").unwrap();
+        assert!(
+            Blocklist::open(folder.path()).is_err(),
+            "a folder is no list"
+        );
+        let mut late = Blocklist::open(&path).unwrap();
+        assert!(late.is_empty() && late.check("turnip").is_ok());
+        std::fs::write(
+            &path,
+            "\u{feff}# words\r\nTurnip  # a vegetable\r\n=Ham\r\n大頭菜\r\n\r\n",
+        )
+        .unwrap();
         let mut list = Blocklist::open(&path).unwrap();
+        late.refresh();
+        assert_eq!(late.check("turnip"), Err(Problem::Blocked), "it came later");
         assert_eq!(list.len(), 3);
-        for bad in ["turnip", "xxTURN1Pxx", "T.u.r.n.i.p", "Tur nip", "ham", "H-a-m", "我是大頭菜", "大・頭・菜"] {
+        for bad in [
+            "turnip",
+            "xxTURN1Pxx",
+            "T.u.r.n.i.p",
+            "Tur nip",
+            "ham",
+            "H-a-m",
+            "我是大頭菜",
+            "大・頭・菜",
+        ] {
             assert_eq!(list.check(bad), Err(Problem::Blocked), "{bad}");
         }
         assert_eq!(list.check("Hamster"), Ok(()));
@@ -213,6 +345,53 @@ mod tests {
         std::fs::write(&path, "cabbage").unwrap();
         list.changed = None; // A second write within the clock's step.
         list.refresh();
-        assert_eq!((list.check("turnip"), list.check("Cabbage")), (Ok(()), Err(Problem::Blocked)));
+        assert_eq!(
+            (list.check("turnip"), list.check("Cabbage")),
+            (Ok(()), Err(Problem::Blocked))
+        );
+    }
+    #[test]
+    fn a_short_word_is_only_refused_on_its_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("blocked.txt");
+        std::fs::write(&path, "~Ham\n~菜\n~ㄘㄞ\nturnip\n").unwrap();
+        let list = Blocklist::open(&path).unwrap();
+        for bad in [
+            "Ham",
+            "HAM",
+            "Ｈａｍ",
+            "H.a.m",
+            "H4M",
+            "ham99",
+            "xX_ham_Xx",
+            "BigHam",
+            "HamGod",
+            "ham玉子",
+            "玉子Ham",
+            "菜",
+            "菜 玉子",
+            "菜123",
+            "Ab菜",
+            "ㄘㄞ玉子",
+            "TURN1P",
+            "7urn1p",
+        ] {
+            assert_eq!(
+                list.check(&parse(bad).unwrap_or(bad.into())),
+                Err(Problem::Blocked),
+                "{bad}"
+            );
+        }
+        for good in [
+            "Hamster",
+            "Graham",
+            "BigHamster",
+            "野菜",
+            "菜菜子",
+            "ㄍㄘㄞ",
+            "玉子123",
+        ] {
+            assert_eq!(list.check(good), Ok(()), "{good}");
+        }
     }
 }

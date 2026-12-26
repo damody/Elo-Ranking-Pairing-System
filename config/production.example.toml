@@ -38,7 +38,8 @@ backup_key_path = "C:/secure/erps-key/backup.key"
 backup_keep_days = 30
 mails_per_day = 500
 # Words nobody may have in their name, one per line; see blocked-names.example.txt. Changes count
-# at once, without a restart. Names chosen before stay.
+# at once, without a restart. Names chosen before stay. Without the file nothing is refused and
+# the server warns at its start. Try a list with: erps-server --check-names LIST < names.txt
 blocked_names_path = "C:/secure/erps/blocked-names.txt"
 # The server reports at its start how long one password check takes; aim for 100 to 300 ms.
 password_memory_kib = 65536
