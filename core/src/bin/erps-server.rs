@@ -12,7 +12,7 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n       erps-server --new-key email|password|backup CONFIG_PATH\n       erps-server --check-backup BACKUP CONFIG_PATH\n       erps-server --restore-backup BACKUP CONFIG_PATH\n       erps-server --lan-test FOLDER [lan|ADDRESS][:PORT] [--practice]\n\n--new-key puts a new key into the accounts or backup key file; it is used from the next start on.\n--check-backup opens a backup completely and writes nothing.\n--restore-backup writes the accounts and ratings of a backup to the paths of the configuration. Stop the server and move the present files away first; it replaces nothing.\n--lan-test runs an encrypted server for this computer and its local network only. Certificates, accounts and mails are kept in the folder. With --practice nobody loses credit, and matches of the last run are over.\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
+            "ERPS matchmaking server\n\nUsage: erps-server [CONFIG_PATH]\n       erps-server --new-key email|password|backup CONFIG_PATH\n       erps-server --check-backup BACKUP CONFIG_PATH\n       erps-server --restore-backup BACKUP CONFIG_PATH\n       erps-server --lan-test FOLDER [lan|ADDRESS][:PORT] [--practice] [--bots-after SECONDS]\n\n--new-key puts a new key into the accounts or backup key file; it is used from the next start on.\n--check-backup opens a backup completely and writes nothing.\n--restore-backup writes the accounts and ratings of a backup to the paths of the configuration. Stop the server and move the present files away first; it replaces nothing.\n--lan-test runs an encrypted server for this computer and its local network only. Certificates, accounts and mails are kept in the folder. With --practice nobody loses credit, and matches of the last run are over. --bots-after changes the 60 seconds after which bots fill a match.\n\nEnvironment:\n  ERPS_LISTEN                 Listen address (default 127.0.0.1:50051)\n  ERPS_AUTH_TOKEN_MAP         Player token-to-UUID JSON object content\n  ERPS_SERVER_AUTH_TOKEN_MAP  Game-server token-to-UUID JSON object content\n\nA player token map also needs a server token map. With player_auth = \"device\" in the configuration only the server map is needed. Start production from a protected copy of erps/config/production.example.toml."
         );
         return Ok(());
     }
@@ -96,12 +96,24 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(feature = "accounts")]
 async fn lan_test(args: &[String]) -> anyhow::Result<()> {
     use anyhow::Context;
-    let practice = args.last().is_some_and(|arg| arg == "--practice");
-    let args = &args[..args.len() - usize::from(practice)];
-    let (folder, address) = match args {
+    let (mut practice, mut bots_after, mut given) = (false, None, Vec::new());
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--practice" => practice = true,
+            "--bots-after" => {
+                let seconds = rest.next().and_then(|text| text.parse().ok());
+                bots_after = Some(seconds.context("--bots-after needs a number of seconds")?);
+            }
+            _ => given.push(arg.clone()),
+        }
+    }
+    let (folder, address) = match &given[..] {
         [folder] => (folder, "lan"),
         [folder, address] => (folder, address.as_str()),
-        _ => anyhow::bail!("expected: --lan-test FOLDER [lan|ADDRESS][:PORT] [--practice]"),
+        _ => anyhow::bail!(
+            "expected: --lan-test FOLDER [lan|ADDRESS][:PORT] [--practice] [--bots-after SECONDS]"
+        ),
     };
     let address = erps::lan::address(address)?;
     let ip = *address.ip();
@@ -112,6 +124,11 @@ async fn lan_test(args: &[String]) -> anyhow::Result<()> {
     let mut setup = erps::lan::setup(folder.as_ref(), ip)?;
     if practice {
         setup.practice();
+    }
+    if let Some(seconds) = bots_after {
+        let fill = &mut setup.config.bot_fill;
+        fill.after_seconds = seconds;
+        fill.join_after_seconds = fill.join_after_seconds.min(seconds);
     }
     println!("ERPS test server for the local network: https://{address}");
     println!("Root certificate for clients: {}", setup.root.display());

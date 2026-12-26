@@ -3,8 +3,9 @@
 use erps_client::{
     account::{AccountClient, Age, CodeFor},
     host::{Host, HostOptions},
-    Client, ConnectOptions,
+    Client, ConnectOptions, Event, QueueMode,
 };
+use tokio_stream::StreamExt;
 use std::{
     io::{BufRead, BufReader},
     path::Path,
@@ -20,10 +21,14 @@ impl Drop for Server {
     }
 }
 fn start(folder: &Path) -> Server {
+    start_with(folder, &[])
+}
+fn start_with(folder: &Path, more: &[&str]) -> Server {
     let mut server = Command::new(env!("CARGO_BIN_EXE_erps-server"))
         .arg("--lan-test")
         .arg(folder)
         .arg("127.0.0.1:0")
+        .args(more)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -96,13 +101,46 @@ async fn a_phone_signs_up_and_a_host_registers() {
 
     // The next start keeps the accounts and what the clients already have.
     drop(server);
-    let server = start(folder.path());
+    let server = start_with(folder.path(), &["--practice", "--bots-after", "2"]);
     assert_eq!(std::fs::read(folder.path().join("root.pem")).unwrap(), root);
     let mut accounts = AccountClient::connect(&options(server.1, "127.0.0.1", ""))
         .await
         .unwrap();
     let again = accounts.login(email, password).await.unwrap();
     assert_eq!(again.player_id, login.player_id);
+
+    // For a demonstration one person alone gets a match with bots right away.
+    let (_host, _launches) = Host::connect(HostOptions {
+        connection: options(server.1, "127.0.0.1", secret.trim()),
+        ..host(secret.trim())
+    })
+    .await
+    .unwrap();
+    let mut player = Client::connect(options(server.1, "127.0.0.1", &again.token))
+        .await
+        .unwrap();
+    let mut events = player.events().await.unwrap();
+    let party = player.create_party("Demo").await.unwrap();
+    let regions = ["tw".to_owned()];
+    let queued = std::time::Instant::now();
+    player
+        .enqueue(
+            party.entity_id,
+            party.revision,
+            QueueMode::FiveVsFive,
+            regions,
+        )
+        .await
+        .unwrap();
+    let found = async {
+        while !matches!(
+            events.next().await.unwrap().unwrap(),
+            Event::Proposal { .. }
+        ) {}
+    };
+    let limit = std::time::Duration::from_secs(8);
+    tokio::time::timeout(limit, found).await.unwrap();
+    assert!(queued.elapsed().as_secs() >= 2);
 }
 #[test]
 fn an_address_outside_of_the_local_network_is_refused() {
