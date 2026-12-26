@@ -84,6 +84,9 @@ impl World {
         self.wait(MINUTE);
         self.accounts.request_code(email, purpose, from(1)).await
     }
+    async fn enter(&self, email: &str) -> Login {
+        self.accounts.login(email, GOOD, from(2)).await.ok().unwrap()
+    }
     async fn join(&self, email: &str) -> Login {
         self.ask(email, Purpose::Register).await.unwrap();
         let code = self.code();
@@ -1134,4 +1137,105 @@ proptest::proptest! {
             assert_eq!(accounts.logout(&text, true).await, Ok(None));
         });
     }
+}
+#[tokio::test]
+async fn a_name_belongs_to_whoever_was_first() {
+    let mut world = World::new();
+    let first = world.join(EMAIL).await;
+    let second = world.join("second@example.com").await;
+    assert_eq!(world.accounts.name_state(&first.token).await, Ok(NameState::default()));
+    let state = world.accounts.rename(&first.token, "  Ｔａｍａｋｏ ").await.unwrap();
+    assert_eq!(state.name.as_deref(), Some("Tamako"));
+    for same in ["Tamako", "TAMAKO", "ｔａｍａｋｏ", "Tama ko", "Tamak0"] {
+        assert_eq!(world.accounts.rename(&second.token, same).await, Err(Error::NameTaken), "{same}");
+    }
+    world.restart();
+    assert_eq!(world.accounts.name(first.player).as_deref(), Some("Tamako"));
+    assert_eq!(world.accounts.rename(&second.token, "tamako").await, Err(Error::NameTaken));
+    world.accounts.rename(&second.token, "玉子").await.unwrap();
+
+    // Thirty days, counted from the last change; the same name again is no change.
+    world.wait(NAME_KEPT_MS - DAY);
+    assert_eq!(world.accounts.rename(&first.token, "Tamako").await.unwrap(), state);
+    let day = DAY / 1000;
+    let early = world.accounts.rename(&first.token, "Tamago").await;
+    assert_eq!(early, Err(Error::NameTooSoon { retry_after_seconds: day }));
+    world.wait(DAY);
+    let first = world.enter(EMAIL).await;
+    // Another spelling of the own name is allowed, and counts.
+    world.accounts.rename(&first.token, "TAMAKO").await.unwrap();
+    assert!(world.accounts.rename(&first.token, "Tamago").await.is_err());
+    world.wait(NAME_KEPT_MS);
+    let (first, second) = (world.enter(EMAIL).await, world.enter("second@example.com").await);
+    world.accounts.rename(&first.token, "Tamago").await.unwrap();
+    // What somebody gave up is free, also after they left for good.
+    world.accounts.rename(&second.token, "Tamako").await.unwrap();
+    world.accounts.delete(first.player).await.unwrap();
+    assert_eq!(world.accounts.name(first.player), None);
+    let third = world.join("third@example.com").await;
+    world.accounts.rename(&third.token, "tamago").await.unwrap();
+}
+#[tokio::test]
+async fn of_many_who_want_a_name_at_once_one_gets_it() {
+    let world = World::new();
+    let mut players = Vec::new();
+    for number in 0..8 {
+        players.push(world.join(&format!("p{number}@example.com")).await);
+        world.wait(HOUR);
+    }
+    let accounts = &world.accounts;
+    let tries = players.iter().map(|login| accounts.rename(&login.token, "玉子"));
+    let mut waiting: Vec<_> = tries.map(Box::pin).collect();
+    let mut results = Vec::new();
+    std::future::poll_fn(|cx| {
+        waiting.retain_mut(|one| match std::future::Future::poll(one.as_mut(), cx) {
+            std::task::Poll::Ready(result) => {
+                results.push(result);
+                false
+            }
+            std::task::Poll::Pending => true,
+        });
+        if waiting.is_empty() { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
+    .await;
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(results.iter().filter(|result| **result == Err(Error::NameTaken)).count(), 7);
+}
+#[tokio::test]
+async fn names_nobody_wants_and_names_from_before_the_rules() {
+    let mut world = World::new();
+    let first = world.join(EMAIL).await;
+    let second = world.join("second@example.com").await;
+    world.accounts.rename(&first.token, "大頭菜").await.unwrap();
+    let list = world.folder.path().join("blocked.txt");
+    std::fs::write(&list, "大頭菜\n").unwrap();
+    world.accounts.set_blocked_names(names::Blocklist::open(&list).unwrap());
+    let refused = world.accounts.rename(&second.token, "我是大頭菜").await;
+    assert_eq!(refused, Err(Error::NameBlocked));
+    assert_eq!(world.accounts.name(first.player).as_deref(), Some("大頭菜"), "it stays");
+    // The limit is on tries, not on names, or somebody could ask through who is there.
+    let mut last = Ok(NameState::default());
+    for number in 0..30 {
+        last = world.accounts.rename(&second.token, &format!("我是大頭菜{number}")).await;
+    }
+    assert!(matches!(last, Err(Error::TooMany { .. })));
+    world.wait(HOUR);
+    world.accounts.rename(&second.token, "Turnip").await.unwrap();
+
+    // Two with one name, as stricter rules could leave behind: both keep it, no third gets it,
+    // and whoever leaves it does not get it back.
+    let path = world.folder.path().join("accounts.jsonl");
+    world.close();
+    let file = std::fs::read_to_string(&path).unwrap().replace("Turnip", "大頭菜");
+    std::fs::write(&path, file).unwrap();
+    world.accounts = World::open(&world.folder, &world.clock, &world.letters).unwrap();
+    for player in [first.player, second.player] {
+        assert_eq!(world.accounts.name(player).as_deref(), Some("大頭菜"));
+    }
+    world.wait(NAME_KEPT_MS);
+    let login = world.enter("second@example.com").await;
+    world.accounts.rename(&login.token, "Radish").await.unwrap();
+    world.wait(NAME_KEPT_MS);
+    let login = world.enter("second@example.com").await;
+    assert_eq!(world.accounts.rename(&login.token, "大頭菜").await, Err(Error::NameTaken));
 }

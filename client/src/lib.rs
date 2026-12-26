@@ -221,6 +221,8 @@ pub struct Match {
     pub match_id: String,
     pub mode: QueueMode,
     pub teams: Vec<Vec<String>>,
+    /// The names of `teams` in the same order.
+    pub names: Vec<Vec<Option<String>>>,
     /// Computer players per team.
     pub bots: Vec<Vec<Bot>>,
     pub endpoint: String,
@@ -256,6 +258,8 @@ pub struct Player {
     pub rating_five_v_five: i32,
     pub rating_free_for_all: i32,
     pub credit: u32,
+    /// Chosen with [`account::AccountClient::rename`]; players without one can be shown by `id`.
+    pub name: Option<String>,
 }
 #[derive(Clone, Debug)]
 // Keep events as directly matchable values in the public SDK. Boxing only State
@@ -271,6 +275,7 @@ pub enum Event {
         match_id: String,
         mode: QueueMode,
         teams: Vec<Vec<String>>,
+        names: Vec<Vec<Option<String>>>,
         bots: Vec<Vec<Bot>>,
         endpoint: String,
         connection_token: String,
@@ -745,18 +750,19 @@ fn ended(v: pb::MatchEnded) -> Option<Ended> {
 /// `None` for a mode this version does not know.
 fn match_info(v: pb::MatchEvent) -> Option<Match> {
     let mode = QueueMode::from_wire(v.mode)?;
-    let (teams, bots) = v
-        .teams
-        .into_iter()
-        .map(|team| {
-            let bots = team.bots.into_iter().map(Bot::from).collect();
-            (team.player_ids, bots)
-        })
-        .unzip();
+    let (mut teams, mut names, mut bots) = (Vec::new(), Vec::new(), Vec::new());
+    for team in v.teams {
+        let mut called = team.player_names.into_iter().map(nonempty);
+        // A server from before there were names sends none.
+        names.push(team.player_ids.iter().map(|_| called.next().flatten()).collect());
+        teams.push(team.player_ids);
+        bots.push(team.bots.into_iter().map(Bot::from).collect());
+    }
     Some(Match {
         match_id: v.match_id,
         mode,
         teams,
+        names,
         bots,
         endpoint: v.endpoint,
         connection_token: v.connection_token,
@@ -770,6 +776,7 @@ fn player(p: pb::PlayerView) -> Player {
         rating_five_v_five: p.rating_five_v_five,
         rating_free_for_all: p.rating_free_for_all,
         credit: p.credit,
+        name: nonempty(p.name),
     }
 }
 fn nonempty(v: String) -> Option<String> {
@@ -793,6 +800,7 @@ fn event(v: pb::ClientEvent) -> Result<Event, Error> {
                     match_id: m.match_id,
                     mode: m.mode,
                     teams: m.teams,
+                    names: m.names,
                     bots: m.bots,
                     endpoint: m.endpoint,
                     connection_token: m.connection_token,
@@ -837,6 +845,7 @@ mod tests {
                     team_index: 0,
                     player_ids: vec!["player".into()],
                     bots: vec![],
+                    player_names: vec![],
                 }],
                 ..Default::default()
             })),
@@ -855,7 +864,7 @@ mod tests {
                     credit: 95,
                     rating_one_v_one: 1234,
                     rating_five_v_five: 1100,
-                    rating_free_for_all: 900,
+                    rating_free_for_all: 900, name: "Tamako".into()
                 }],
                 ..Default::default()
             })),
@@ -863,7 +872,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            matches!(decoded, Event::Party(Party { members, player_details, .. }) if members == vec!["player"] && player_details == vec![Player { id: "player".into(), rating: 1234, rating_one_v_one: 1234, rating_five_v_five: 1100, rating_free_for_all: 900, credit: 95 }])
+            matches!(decoded, Event::Party(Party { members, player_details, .. }) if members == vec!["player"] && player_details == vec![Player { id: "player".into(), rating: 1234, rating_one_v_one: 1234, rating_five_v_five: 1100, rating_free_for_all: 900, credit: 95, name: Some("Tamako".into()) }])
         );
     }
     #[test]
@@ -874,7 +883,7 @@ mod tests {
             credit: 55,
             rating_one_v_one: 1001,
             rating_five_v_five: 1002,
-            rating_free_for_all: 1003,
+            rating_free_for_all: 1003, name: "Tamako".into()
         };
         let decoded = state(pb::ClientState {
             player_id: "player".into(),

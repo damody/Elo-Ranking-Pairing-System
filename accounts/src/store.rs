@@ -1,10 +1,10 @@
 //! The accounts file: one JSON line per change, applied in order.
 //!
 //! A line cut off by a crash is dropped at the next start; any other damage stops the start.
-use crate::{Account, Error};
+use crate::{names, Account, Error};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -34,6 +34,9 @@ pub struct Store {
     tidy_at: u64,
     accounts: HashMap<Uuid, Account>,
     by_email: HashMap<String, Uuid>,
+    /// By [`names::key`]. More than one player only if the rules became stricter: nobody loses
+    /// a name for that.
+    by_name: HashMap<String, HashSet<Uuid>>,
 }
 impl Store {
     pub fn open(path: &Path, now: u64) -> anyhow::Result<Self> {
@@ -46,6 +49,7 @@ impl Store {
             tidy_at: now + TIDY_MS,
             accounts: HashMap::new(),
             by_email: HashMap::new(),
+            by_name: HashMap::new(),
         };
         if path.exists() {
             let bytes = fs::read(path)?;
@@ -83,6 +87,7 @@ impl Store {
             tidy_at: 0,
             accounts: HashMap::new(),
             by_email: HashMap::new(),
+            by_name: HashMap::new(),
         };
         for account in accounts {
             store.apply(account);
@@ -123,6 +128,10 @@ impl Store {
         let mut found = emails.iter().filter_map(|email| self.by_email.get(email));
         self.accounts.get(found.next()?)
     }
+    pub fn name_taken(&self, key: &str, by_other_than: Uuid) -> bool {
+        let mut players = self.by_name.get(key).into_iter().flatten();
+        players.any(|player| *player != by_other_than)
+    }
     pub fn accounts(&self) -> impl Iterator<Item = &Account> {
         self.accounts.values()
     }
@@ -161,11 +170,23 @@ impl Store {
         self.remove(account.player);
         let player = account.player;
         self.by_email.insert(account.email.clone(), player);
+        if let Some(name) = &account.name {
+            let players = self.by_name.entry(names::key(&name.text)).or_default();
+            players.insert(player);
+        }
         self.accounts.insert(player, account);
     }
     fn remove(&mut self, player: Uuid) {
         if let Some(account) = self.accounts.remove(&player) {
             self.by_email.remove(&account.email);
+            if let Some(key) = account.name.map(|name| names::key(&name.text)) {
+                if let Some(players) = self.by_name.get_mut(&key) {
+                    players.remove(&player);
+                    if players.is_empty() {
+                        self.by_name.remove(&key);
+                    }
+                }
+            }
         }
     }
     fn write(&mut self, line: &Line, sync: bool) -> Result<(), Error> {

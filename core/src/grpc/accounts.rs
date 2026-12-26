@@ -21,6 +21,9 @@ impl TokenValidator for Accounts {
     fn age_needed(&self, player: PlayerId) -> bool {
         Accounts::age_needed(self, player.as_uuid())
     }
+    fn name(&self, player: PlayerId) -> Option<String> {
+        Accounts::name(self, player.as_uuid())
+    }
 }
 #[tonic::async_trait]
 impl Players for CoreHandle {
@@ -88,6 +91,11 @@ impl Players for CoreHandle {
                 left: last.left,
             }),
         })
+    }
+    async fn renamed(&self, player: Uuid) {
+        let player = PlayerId::from_uuid(player);
+        self.call_patiently(move |state| state.show_again(player))
+            .await;
     }
     async fn admit(&self, player: Uuid) {
         let player = PlayerId::from_uuid(player);

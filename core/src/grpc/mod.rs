@@ -339,6 +339,10 @@ pub trait TokenValidator: Send + Sync + 'static {
     fn age_needed(&self, _player: PlayerId) -> bool {
         false
     }
+    /// What other players see.
+    fn name(&self, _player: PlayerId) -> Option<String> {
+        None
+    }
 }
 pub trait ServerTokenValidator: Send + Sync + 'static {
     fn validate(&self, token: &str, server: ServerId) -> Result<(), Status>;
@@ -1550,6 +1554,12 @@ async fn serve_all(
     #[cfg(feature = "accounts")]
     let stored = Arc::downgrade(&profiles);
     let core = CoreHandle::spawn_epoch(config, profiles, crate::clock::Clock::system().now_ms());
+    let names = validator.clone();
+    core.call(move |state| {
+        state.names = Some(names);
+        Ok(())
+    })
+    .await?;
     let matchmaking = pb::matchmaking_service_server::MatchmakingServiceServer::new(
         MatchmakingGrpc::with_validator(core.clone(), validator),
     );

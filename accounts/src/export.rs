@@ -61,6 +61,8 @@ pub(crate) struct Document {
     pub created: String,
     #[serde(rename = "年齡範圍")]
     pub age: &'static str,
+    #[serde(rename = "顯示名稱")]
+    pub name: Option<String>,
     #[serde(rename = "登入中的裝置")]
     pub logins: Vec<Device>,
     #[serde(flatten)]

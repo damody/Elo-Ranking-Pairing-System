@@ -103,6 +103,8 @@ pub fn setup(folder: &Path, address: Ipv4Addr) -> anyhow::Result<Setup> {
     let secret = fs::read_to_string(&host_secret)?.trim().to_owned();
     anyhow::ensure!(secret.len() >= 32, "host.secret is damaged");
     let mails = private.join("mail.txt");
+    // Put there by hand, if at all.
+    let blocked_names = folder.join("blocked-names.txt");
     let text = |path: &Path| Some(path.display().to_string());
     Ok(Setup {
         config: ErpsConfig {
@@ -113,6 +115,7 @@ pub fn setup(folder: &Path, address: Ipv4Addr) -> anyhow::Result<Setup> {
             accounts_path: text(&private.join("accounts.jsonl")),
             accounts_key_path: text(&private.join("accounts.key")),
             mail_outbox_path: text(&mails),
+            blocked_names_path: text(&blocked_names).filter(|_| blocked_names.exists()),
             backup_path: text(&folder.join("backups")),
             backup_key_path: text(&private.join("backup.key")),
             state_path: text(&private.join("state.jsonl")),

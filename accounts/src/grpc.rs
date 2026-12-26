@@ -19,6 +19,8 @@ pub trait Players: Send + Sync + 'static {
     async fn forget(&self, player: Uuid) -> Result<(), Status>;
     /// Everything stored about a player.
     async fn play(&self, player: Uuid) -> Result<crate::export::Play, Status>;
+    /// The player has a new name.
+    async fn renamed(&self, player: Uuid);
     /// The deletion is over, successful or not.
     async fn admit(&self, player: Uuid);
 }
@@ -58,6 +60,11 @@ impl From<Error> for Status {
             Error::WrongCode => (Self::failed_precondition(text), "wrong-code"),
             Error::LoginExpired => (Self::unauthenticated(text), "login-expired"),
             Error::TooMany { .. } => (Self::resource_exhausted(text), "too-many"),
+            Error::NameLength => (Self::invalid_argument(text), "name-length"),
+            Error::NameCharacters => (Self::invalid_argument(text), "name-characters"),
+            Error::NameBlocked => (Self::invalid_argument(text), "name-blocked"),
+            Error::NameTaken => (Self::already_exists(text), "name-taken"),
+            Error::NameTooSoon { .. } => (Self::failed_precondition(text), "name-too-soon"),
             Error::Busy => (Self::resource_exhausted(text), "busy"),
             Error::NoMail => (Self::unavailable(text), "no-mail"),
             Error::Storage => (Self::unavailable(text), "unavailable"),
@@ -65,6 +72,9 @@ impl From<Error> for Status {
         let reason = tonic::metadata::MetadataValue::from_static(reason);
         status.metadata_mut().insert(REASON, reason);
         if let Error::TooMany {
+            retry_after_seconds,
+        }
+        | Error::NameTooSoon {
             retry_after_seconds,
         } = error
         {
@@ -265,6 +275,29 @@ impl AccountService for AccountGrpc {
         Ok(Response::new(pb::AgeResponse {
             needed: self.accounts.age_needed(player),
         }))
+    }
+    async fn name(
+        &self,
+        request: Request<pb::NameRequest>,
+    ) -> Result<Response<pb::NameResponse>, Status> {
+        let r = request.into_inner();
+        check(r.api.as_ref())?;
+        let (accounts, players) = (self.accounts.clone(), self.players.clone());
+        finish(async move {
+            let state = match r.name.as_deref() {
+                Some(name) => {
+                    let state = accounts.rename(&r.login_token, name).await?;
+                    players.renamed(accounts.player(&r.login_token)?).await;
+                    state
+                }
+                None => accounts.name_state(&r.login_token).await?,
+            };
+            Ok(Response::new(pb::NameResponse {
+                name: state.name,
+                next_change_ms: state.next_change_ms as i64,
+            }))
+        })
+        .await
     }
     async fn delete_account(
         &self,

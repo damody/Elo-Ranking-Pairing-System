@@ -238,6 +238,12 @@ async fn serve_accounts(
             },
         },
     )?;
+    match &config.blocked_names_path {
+        Some(path) => {
+            accounts.set_blocked_names(erps_accounts::names::Blocklist::open(path.as_ref())?);
+        }
+        None => eprintln!("WARNING: no blocked_names_path; players can call themselves anything"),
+    }
     match (&config.backup_path, &config.backup_key_path) {
         (Some(folder), Some(key)) => accounts.set_backups(erps_accounts::backup::Backups::open(
             folder.as_ref(),

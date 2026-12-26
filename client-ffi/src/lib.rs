@@ -171,6 +171,7 @@ fn mapped_event(event: Event) -> ErpsEvent {
             bots,
             endpoint,
             connection_token,
+            ..
         } => ErpsEvent {
             kind: 3,
             deadline_ms: 0,

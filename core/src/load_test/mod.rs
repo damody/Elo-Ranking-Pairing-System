@@ -1317,6 +1317,7 @@ mod tests {
             mode: pb::QueueMode::FiveVFive as i32,
             teams: vec![
                 pb::Team {
+                    player_names: vec![],
                     team_index: 0,
                     player_ids: ["a", "c", "d", "e", "f"]
                         .into_iter()
@@ -1325,6 +1326,7 @@ mod tests {
                     bots: vec![],
                 },
                 pb::Team {
+                    player_names: vec![],
                     team_index: 1,
                     player_ids: ["b", "g", "h", "i", "j"]
                         .into_iter()
@@ -1363,6 +1365,7 @@ mod tests {
             mode: pb::QueueMode::FiveVFive as i32,
             teams: vec![
                 pb::Team {
+                    player_names: vec![],
                     team_index: 0,
                     player_ids: ["a", "b", "c", "d", "e"]
                         .into_iter()
@@ -1371,6 +1374,7 @@ mod tests {
                     bots: vec![],
                 },
                 pb::Team {
+                    player_names: vec![],
                     team_index: 1,
                     player_ids: ["f", "g", "h", "i", "j"]
                         .into_iter()

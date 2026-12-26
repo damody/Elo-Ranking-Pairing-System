@@ -96,6 +96,7 @@ impl Outcome {
 pub(super) struct AuthorityState {
     pub(super) config: ErpsConfig,
     pub(super) clock: Clock,
+    pub(super) names: Option<Arc<dyn super::TokenValidator>>,
     /// Makes the IDs of this process differ from those of earlier ones.
     pub(super) id_epoch: u64,
     pub(super) next_domain_id: u64,
@@ -176,6 +177,7 @@ impl AuthorityState {
         Self {
             config,
             clock,
+            names: None,
             id_epoch: 0,
             next_domain_id: 0,
             logical_clock: 0,
@@ -884,9 +886,21 @@ impl AuthorityState {
             rating_one_v_one: self.rating(player, QueueMode::OneVsOne),
             rating_five_v_five: self.rating(player, QueueMode::FiveVsFive),
             rating_free_for_all: self.rating(player, QueueMode::FreeForAll),
+            name: self.name(player),
         }
     }
-    fn teams_view(proposal: &Proposal) -> Vec<pb::Team> {
+    fn name(&self, player: PlayerId) -> String {
+        let names = self.names.as_ref();
+        names.and_then(|names| names.name(player)).unwrap_or_default()
+    }
+    /// Sends out what holds the player's name.
+    pub(super) fn show_again(&self, player: PlayerId) {
+        self.emit_state(player);
+        if let Some(party) = self.player_party.get(&player) {
+            self.emit_party(*party);
+        }
+    }
+    fn teams_view(&self, proposal: &Proposal) -> Vec<pb::Team> {
         proposal
             .teams
             .iter()
@@ -894,6 +908,7 @@ impl AuthorityState {
             .map(|(index, players)| pb::Team {
                 team_index: index as u32,
                 player_ids: players.iter().map(ToString::to_string).collect(),
+                player_names: players.iter().map(|player| self.name(*player)).collect(),
                 bots: proposal
                     .bots
                     .get(index)
@@ -916,7 +931,7 @@ impl AuthorityState {
         Some(pb::MatchEvent {
             match_id: match_id.to_string(),
             mode: pb_mode(proposal.mode),
-            teams: Self::teams_view(proposal),
+            teams: self.teams_view(proposal),
             endpoint: access.endpoint.clone(),
             connection_token: access
                 .player_tokens
@@ -1591,7 +1606,7 @@ impl AuthorityState {
             .flatten()
             .map(|player| self.player_view(*player))
             .collect();
-        let teams = Self::teams_view(proposal);
+        let teams = self.teams_view(proposal);
         let match_id = MatchId::from_uuid(self.next_uuid(4));
         let sent = self.tell(
             server_id,

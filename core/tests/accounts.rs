@@ -2,7 +2,7 @@
 use erps::{config::PlayerAuth, grpc::DevelopmentTokenValidator, ErpsConfig};
 use erps_accounts::{mail::Outbox, Accounts};
 use erps_client::{
-    account::{AccountClient, Age, CodeFor, Login, Refusal},
+    account::{AccountClient, Age, CodeFor, Login, NameRefusal, Refusal},
     host::{Host, HostEvent, HostOptions, Outcome},
     Client, ConnectOptions, Error, Event, QueueMode,
 };
@@ -158,6 +158,29 @@ async fn from_sign_up_to_a_rated_match_and_a_deleted_account() {
     let stranger = Client::connect(server.options("left@example.com")).await;
     assert_eq!(refusal(stranger), Refusal::LoginExpired);
 
+    let mut accounts = server.accounts().await;
+    assert_eq!(accounts.name(&left.token).await.unwrap().name, None);
+    let chosen = accounts.rename(&left.token, " Ｔａｍａｋｏ ").await.unwrap();
+    assert_eq!(chosen.name.as_deref(), Some("Tamako"));
+    assert!(chosen.next_change_ms > 0);
+    assert_eq!(accounts.name(&left.token).await.unwrap(), chosen);
+    let why = |result: Result<_, Error>| NameRefusal::of(&result.err().unwrap());
+    let days = 30 * 24 * 60 * 60;
+    let again = why(accounts.rename(&left.token, "Tamago").await);
+    let NameRefusal::TooSoon { retry_after_seconds } = again else {
+        panic!("{again:?}")
+    };
+    assert!((days - 60..=days).contains(&retry_after_seconds));
+    for (name, refusal) in [
+        ("tamak0", NameRefusal::Taken),
+        ("a", NameRefusal::Length),
+        ("玉子😀", NameRefusal::Characters),
+    ] {
+        assert_eq!(why(accounts.rename(&right.token, name).await), refusal);
+    }
+    let stranger = why(accounts.rename("made up", "Stranger").await);
+    assert_eq!(stranger, NameRefusal::Other(Refusal::LoginExpired));
+
     let mut options = HostOptions::five_v_five(
         server.options("host"),
         uuid::Uuid::from_u128(7).to_string(),
@@ -210,7 +233,34 @@ async fn from_sign_up_to_a_rated_match_and_a_deleted_account() {
         clients.push(timeout(LONG, task).await.unwrap().unwrap());
     }
 
-    let mut accounts = server.accounts().await;
+    // Everybody in the match and its host see the names.
+    let called = |id: &str| (id == left.player_id).then(|| "Tamako".to_owned());
+    let players = launch.teams.iter().flat_map(|team| &team.players);
+    assert!(players.clone().all(|player| player.name == called(&player.id)));
+    assert!(players.clone().any(|player| player.name.is_some()));
+    for (client, _) in &mut clients {
+        let state = client.get_state().await.unwrap();
+        let playing = state.current_match.unwrap();
+        for (ids, names) in playing.teams.iter().zip(&playing.names) {
+            assert!(ids.iter().map(|id| called(id)).eq(names.iter().cloned()));
+        }
+        assert_eq!(playing.names.iter().flatten().flatten().count(), 1);
+    }
+    // A name chosen while connected reaches the lobby by itself.
+    let (client, events) = &mut clients[1];
+    client.create_party("Later").await.ok();
+    accounts.rename(&right.token, "玉子").await.unwrap();
+    let told = async {
+        loop {
+            if let Event::State(state) = events.next().await.unwrap().unwrap() {
+                if state.profile.unwrap().name.as_deref() == Some("玉子") {
+                    return;
+                }
+            }
+        }
+    };
+    timeout(LONG, told).await.unwrap();
+
     // Others depend on this player now.
     let early = accounts.delete_account(&left.token, GOOD).await;
     assert_eq!(refusal(early), Refusal::InMatch);

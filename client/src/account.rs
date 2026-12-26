@@ -105,6 +105,47 @@ impl Refusal {
     }
 }
 
+/// Why a name was not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameRefusal {
+    /// Shorter than 2 characters, or longer than 16 letters or 8 Chinese characters.
+    Length,
+    /// Something else than Chinese, Japanese, Korean, English letters, digits, `_-.·` and
+    /// single spaces inside.
+    Characters,
+    /// Not allowed by the operator.
+    Blocked,
+    /// Somebody has it, or one that looks the same.
+    Taken,
+    /// The last change is less than 30 days ago.
+    TooSoon {
+        retry_after_seconds: u64,
+    },
+    Other(Refusal),
+}
+impl NameRefusal {
+    pub fn of(error: &Error) -> Self {
+        match error.reason().unwrap_or_default() {
+            "name-length" => Self::Length,
+            "name-characters" => Self::Characters,
+            "name-blocked" => Self::Blocked,
+            "name-taken" => Self::Taken,
+            "name-too-soon" => Self::TooSoon {
+                retry_after_seconds: retry_after(error).unwrap_or(60),
+            },
+            _ => Self::Other(Refusal::of(error)),
+        }
+    }
+}
+/// What other players see of this one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Name {
+    /// Nothing until the player chose one.
+    pub name: Option<String>,
+    /// From when on another one can be chosen; 0 is now.
+    pub next_change_ms: i64,
+}
+
 fn retry_after(error: &Error) -> Option<u64> {
     let Error::Rpc(status) = error else {
         return None;
@@ -271,6 +312,27 @@ impl AccountClient {
             guardian_agreed,
         };
         Ok(self.rpc.age(request).await?.into_inner().needed)
+    }
+    pub async fn name(&mut self, token: &str) -> Result<Name, Error> {
+        self.names(token, None).await
+    }
+    /// The first name can be chosen at any time, the next 30 days later: say so before asking.
+    /// The answer has the name as it was stored, without spaces around it and with ordinary
+    /// instead of full-width letters. See [`NameRefusal::of`] for the errors.
+    pub async fn rename(&mut self, token: &str, name: &str) -> Result<Name, Error> {
+        self.names(token, Some(name.into())).await
+    }
+    async fn names(&mut self, token: &str, name: Option<String>) -> Result<Name, Error> {
+        let request = pb::NameRequest {
+            api: Some(api()),
+            login_token: token.into(),
+            name,
+        };
+        let answer = self.rpc.name(request).await?.into_inner();
+        Ok(Name {
+            name: answer.name,
+            next_change_ms: answer.next_change_ms,
+        })
     }
     /// Deletes account, ratings and block list for good.
     pub async fn delete_account(&mut self, token: &str, password: &str) -> Result<(), Error> {

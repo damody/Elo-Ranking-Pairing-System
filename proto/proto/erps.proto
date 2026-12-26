@@ -26,7 +26,8 @@ message ProposalResponseRequest { MutationMeta meta = 1; string proposal_id = 2;
 message StateRequest { string session_token = 1; ApiVersion api = 2; }
 message WatchEventsRequest { string session_token = 1; ApiVersion api = 2; }
 message OperationResult { bool accepted = 1; string code = 2; string message = 3; string entity_id = 4; uint64 revision = 5; }
-message PlayerView { string player_id = 1; int32 rating = 2; uint32 credit = 3; int32 rating_one_v_one = 4; int32 rating_five_v_five = 5; int32 rating_free_for_all = 6; }
+// name is what the player calls themselves, empty before they chose one. Only accounts have names.
+message PlayerView { string player_id = 1; int32 rating = 2; uint32 credit = 3; int32 rating_one_v_one = 4; int32 rating_five_v_five = 5; int32 rating_free_for_all = 6; string name = 7; }
 message PartyView { string party_id = 1; string name = 2; string leader_id = 3; repeated PlayerView members = 4; uint64 revision = 5; string state = 6; }
 message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; reserved 13; repeated BlockedPlayer blocked_players = 14; MatchEnded last_match = 15; }
 // How the player's last match ended: for them only, until their next one opens or a day is over.
@@ -34,8 +35,9 @@ message ClientState { string player_id = 1; PartyView party = 2; string ticket_i
 // to have left it. host_lost: its server never reported a result.
 message MatchEnded { string match_id = 1; MatchOutcome outcome = 2; uint32 winning_team = 3; int64 ended_ms = 4; optional int32 rating_before = 5; optional int32 rating_after = 6; optional uint32 credit_before = 7; optional uint32 credit_after = 8; bool left = 9; bool host_lost = 10; uint32 own_team = 11; }
 message MatchEvent { string match_id = 1; QueueMode mode = 2; repeated Team teams = 3; string endpoint = 4; string connection_token = 5; }
-// Teams list people in player_ids and computer players in bots.
-message Team { uint32 team_index = 1; repeated string player_ids = 2; repeated Bot bots = 3; }
+// Teams list people in player_ids and computer players in bots. player_names has the same order
+// as player_ids; empty for somebody without a name.
+message Team { uint32 team_index = 1; repeated string player_ids = 2; repeated Bot bots = 3; repeated string player_names = 4; }
 // level starts at 1 (weakest); rating is the strength the level is assumed to have.
 message Bot { uint32 level = 1; int32 rating = 2; }
 message ProposalCancelledEvent { string proposal_id = 1; string reason = 2; uint32 credit = 3; bool eligible = 4; int64 credit_suspended_until_ms = 5; }
@@ -117,7 +119,8 @@ service AdminService { rpc Snapshot(AdminSnapshotRequest) returns (AdminSnapshot
 
 // Accounts with an email address and a password. Errors carry the metadata erps-reason (email,
 // weak-password, wrong-login, wrong-password, wrong-code, login-expired, too-many with
-// erps-retry-after-seconds, busy, no-mail, in-match, unavailable).
+// erps-retry-after-seconds, busy, no-mail, in-match, name-length, name-characters, name-blocked,
+// name-taken, name-too-soon with erps-retry-after-seconds, unavailable).
 enum CodePurpose { CODE_PURPOSE_UNSPECIFIED = 0; CODE_PURPOSE_REGISTER = 1; CODE_PURPOSE_RESET_PASSWORD = 2; }
 message CodeRequest { ApiVersion api = 1; string email = 2; CodePurpose purpose = 3; }
 // The same answer whether or not the address has an account.
@@ -134,6 +137,11 @@ message LoginResponse { string player_id = 1; string login_token = 2; int64 expi
 // asks whether one is needed.
 message AgeRequest { ApiVersion api = 1; string login_token = 2; AgeBand age = 3; bool guardian_agreed = 4; }
 message AgeResponse { bool needed = 1; }
+// Chooses the name other players see: the first at any time, the next 30 days later. No two
+// players have names that look the same. Without a name it only asks for the present one.
+message NameRequest { ApiVersion api = 1; string login_token = 2; optional string name = 3; }
+// next_change_ms: from when on another name can be chosen; 0 is now.
+message NameResponse { optional string name = 1; int64 next_change_ms = 2; }
 message ChangePasswordRequest { ApiVersion api = 1; string login_token = 2; string old_password = 3; string new_password = 4; }
 message LogoutRequest { ApiVersion api = 1; string login_token = 2; bool everywhere = 3; }
 message DeleteAccountRequest { ApiVersion api = 1; string login_token = 2; string password = 3; }
@@ -157,4 +165,5 @@ service AccountService {
   rpc ChangeEmail(EmailChangeRequest) returns (AccountResult);
   rpc ExportData(ExportRequest) returns (ExportResponse);
   rpc Age(AgeRequest) returns (AgeResponse);
+  rpc Name(NameRequest) returns (NameResponse);
 }

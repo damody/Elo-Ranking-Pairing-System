@@ -12,6 +12,7 @@ pub mod grpc;
 pub mod keys;
 pub mod limits;
 pub mod mail;
+pub mod names;
 pub mod password;
 mod store;
 
@@ -48,6 +49,8 @@ pub const CODE_LIFETIME_MS: u64 = 15 * MINUTE;
 /// million; a low number would let anybody spoil somebody else's code.
 const CODE_ATTEMPTS: u32 = 100;
 const CODE_DIGITS: usize = 8;
+/// A name stays at least this long.
+pub const NAME_KEPT_MS: u64 = 30 * DAY;
 /// Codes waiting at a time; more would only come from an attack.
 const CODES: usize = 100_000;
 
@@ -58,6 +61,7 @@ mod rules {
     pub const LOGIN_SOURCE: Rule = Rule::new("login-source", 30, 15 * MINUTE);
     /// Not for sources where the player logged in lately, or anybody could lock them out.
     pub const LOGIN_ACCOUNT: Rule = Rule::new("login-account", 50, HOUR);
+    pub const NAME_PLAYER: Rule = Rule::new("name-player", 20, 10 * MINUTE);
     pub const LOGGED_IN_HERE: Rule = Rule::new("logged-in-here", 1, 30 * DAY);
     pub const PASSWORD_AGAIN: Rule = Rule::new("password-again", 5, 15 * MINUTE);
     pub const CODE_HERE: Rule = Rule::new("code-here", 5, 15 * MINUTE);
@@ -94,6 +98,16 @@ pub enum Error {
     LoginExpired,
     #[error("too many attempts")]
     TooMany { retry_after_seconds: u64 },
+    #[error("the name is too short or too long")]
+    NameLength,
+    #[error("the name holds characters that are not allowed")]
+    NameCharacters,
+    #[error("the name is not allowed")]
+    NameBlocked,
+    #[error("another player has this name or one that looks the same")]
+    NameTaken,
+    #[error("the name was changed less than 30 days ago")]
+    NameTooSoon { retry_after_seconds: u64 },
     #[error("the server is busy")]
     Busy,
     #[error("sign-up is not open: the server cannot send mail")]
@@ -111,6 +125,15 @@ pub enum Age {
     TeenGuardianAgreed,
     Adult,
 }
+impl From<names::Problem> for Error {
+    fn from(problem: names::Problem) -> Self {
+        match problem {
+            names::Problem::Length => Self::NameLength,
+            names::Problem::Characters => Self::NameCharacters,
+            names::Problem::Blocked => Self::NameBlocked,
+        }
+    }
+}
 /// Hashes, dates and an encrypted address; `Debug` is still not implemented.
 #[derive(Clone, Serialize, Deserialize)]
 struct Account {
@@ -125,9 +148,32 @@ struct Account {
     /// Nothing for accounts from before it was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     age: Option<Age>,
+    /// Nothing until the player chooses one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<Name>,
     created_day: u64,
     #[serde(default)]
     logins: Vec<LoginRecord>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Name {
+    text: String,
+    since_ms: u64,
+}
+/// What a player is called, and from when on that can be changed (0: now).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameState {
+    pub name: Option<String>,
+    pub next_change_ms: u64,
+}
+impl NameState {
+    fn of(account: &Account) -> Self {
+        let name = account.name.as_ref();
+        Self {
+            name: name.map(|name| name.text.clone()),
+            next_change_ms: name.map_or(0, |name| name.since_ms + NAME_KEPT_MS),
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct LoginRecord {
@@ -166,6 +212,7 @@ struct Index {
     used: HashSet<Uuid>,
     /// Players whose age was never asked. They cannot queue.
     ageless: HashSet<Uuid>,
+    names: HashMap<Uuid, String>,
 }
 /// Everything that is stored. Only touched on threads that may wait for the disk.
 struct Vault {
@@ -191,6 +238,9 @@ impl Vault {
             index.ageless.insert(account.player);
         } else {
             index.ageless.remove(&account.player);
+        }
+        if let Some(name) = account.name {
+            index.names.insert(account.player, name.text);
         }
         for login in account.logins {
             index
@@ -228,6 +278,7 @@ pub struct Accounts {
     /// By address fingerprint and purpose. Lost in a restart; players ask for a new one, which
     /// the stored limits count as usual.
     codes: Mutex<HashMap<(String, Purpose), Code>>,
+    blocked_names: Arc<Mutex<names::Blocklist>>,
     keys: Keys,
     hasher: Hasher,
     mailer: Option<Arc<dyn Mailer>>,
@@ -321,6 +372,10 @@ impl Accounts {
             logins,
             used: HashSet::new(),
             ageless: store.accounts().filter(ageless).map(|a| a.player).collect(),
+            names: store
+                .accounts()
+                .filter_map(|a| Some((a.player, a.name.as_ref()?.text.clone())))
+                .collect(),
         }));
         Ok(Self {
             hasher,
@@ -332,12 +387,17 @@ impl Accounts {
             })),
             index,
             backups: Arc::default(),
+            blocked_names: Arc::default(),
             limits: Mutex::new(limits),
             codes: Mutex::default(),
             mailer,
             mails_per_day: settings.mails_per_day,
             clock,
         })
+    }
+    /// Words that are refused in new names. Names chosen before stay.
+    pub fn set_blocked_names(&self, list: names::Blocklist) {
+        *lock(&self.blocked_names) = list;
     }
     pub fn set_backups(&self, backups: Backups) {
         *lock(&self.backups) = Some(backups);
@@ -538,6 +598,7 @@ impl Accounts {
                 address,
                 password,
                 age: Some(age),
+                name: None,
                 created_day: now / DAY,
                 logins: Vec::new(),
             };
@@ -704,6 +765,56 @@ impl Accounts {
                 vault.put(account, true)?;
             }
             Ok(())
+        })
+        .await
+    }
+    pub fn name(&self, player: Uuid) -> Option<String> {
+        let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+        index.names.get(&player).cloned()
+    }
+    pub async fn name_state(&self, token: &str) -> Result<NameState, Error> {
+        let player = self.player(token)?;
+        self.stored(move |vault| {
+            let account = vault.store.by_player(player);
+            account.map(NameState::of).ok_or(Error::LoginExpired)
+        })
+        .await
+    }
+    /// Gives a player the name, unless somebody else has it or one that looks the same. The
+    /// first one is chosen at any time, the next after [`NAME_KEPT_MS`]. The old one is free
+    /// for others at once.
+    pub async fn rename(&self, token: &str, text: &str) -> Result<NameState, Error> {
+        let player = self.player(token)?;
+        self.take(&[(rules::NAME_PLAYER, &[&player.to_string()])])?;
+        let text = names::parse(text)?;
+        let (blocked, now) = (self.blocked_names.clone(), self.now());
+        self.stored(move |vault| {
+            let account = vault.store.by_player(player).cloned();
+            let mut account = account.ok_or(Error::LoginExpired)?;
+            if account.name.as_ref().is_some_and(|name| name.text == text) {
+                return Ok(NameState::of(&account));
+            }
+            let wait = NameState::of(&account).next_change_ms.saturating_sub(now);
+            if wait > 0 {
+                return Err(Error::NameTooSoon {
+                    retry_after_seconds: wait.div_ceil(1000),
+                });
+            }
+            {
+                let mut blocked = lock(&blocked);
+                blocked.refresh();
+                blocked.check(&text)?;
+            }
+            if vault.store.name_taken(&names::key(&text), player) {
+                return Err(Error::NameTaken);
+            }
+            account.name = Some(Name {
+                text,
+                since_ms: now,
+            });
+            let state = NameState::of(&account);
+            vault.put(account, true)?;
+            Ok(state)
         })
         .await
     }
@@ -882,6 +993,7 @@ impl Accounts {
             email: email.map(|email| email.as_str().to_owned()),
             created: export::date(account.created_day),
             age: export::age(account.age),
+            name: account.name.as_ref().map(|name| name.text.clone()),
             logins: account
                 .logins
                 .iter()
@@ -947,6 +1059,7 @@ impl Accounts {
             let mut index = vault.index.write().unwrap_or_else(PoisonError::into_inner);
             index.logins.retain(|_, (owner, _)| *owner != player);
             index.ageless.remove(&player);
+            index.names.remove(&player);
             drop(index);
             vault.store.delete(player)
         })

@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "EmailChangeCodeRequest",
         "EmailChangeRequest",
         "ExportRequest",
+        "NameRequest",
         "ExportResponse",
         "ConnectRequest",
         "ConnectResponse",

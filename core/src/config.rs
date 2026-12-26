@@ -68,6 +68,9 @@ pub struct ErpsConfig {
     pub mail_outbox_path: Option<String>,
     /// Mails sent per day at most, over all players.
     pub mails_per_day: u32,
+    /// Words nobody may have in their name; the file explains itself in
+    /// `config/blocked-names.example.txt` and can be changed while the server runs.
+    pub blocked_names_path: Option<String>,
     /// Cost of one password check: memory and passes over it. The server measures at the start
     /// how long that takes and warns outside of 100 to 300 ms.
     pub password_memory_kib: u32,
@@ -164,6 +167,7 @@ impl Default for ErpsConfig {
             backup_keep_days: 30,
             mail_outbox_path: None,
             mails_per_day: 500,
+            blocked_names_path: None,
             password_memory_kib: 64 * 1024,
             password_passes: 3,
             trusted_proxies: Vec::new(),
