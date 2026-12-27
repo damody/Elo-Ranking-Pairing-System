@@ -823,6 +823,7 @@ impl MatchmakingService for MatchmakingGrpc {
                     version: version,
                 };
                 let tid = ticket.id;
+                s.version_removals.remove(&id);
                 s.tickets.insert(id, ticket);
                 s.match_again = true;
                 s.emit_party(id);

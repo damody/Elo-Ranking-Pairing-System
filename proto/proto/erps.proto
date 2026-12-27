@@ -29,7 +29,7 @@ message OperationResult { bool accepted = 1; string code = 2; string message = 3
 // name is what the player calls themselves, empty before they chose one. Only accounts have names.
 message PlayerView { string player_id = 1; int32 rating = 2; uint32 credit = 3; int32 rating_one_v_one = 4; int32 rating_five_v_five = 5; int32 rating_free_for_all = 6; string name = 7; }
 message PartyView { string party_id = 1; string name = 2; string leader_id = 3; repeated PlayerView members = 4; uint64 revision = 5; string state = 6; }
-message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; reserved 13; repeated BlockedPlayer blocked_players = 14; MatchEnded last_match = 15; }
+message ClientState { string player_id = 1; PartyView party = 2; string ticket_id = 3; string proposal_id = 4; string match_id = 5; PlayerView profile = 6; int64 credit_suspended_until_ms = 7; QueueMode queue_mode = 8; repeated string allowed_regions = 9; int64 proposal_deadline_ms = 10; MatchEvent current_match = 11; int64 queued_since_ms = 12; reserved 13; repeated BlockedPlayer blocked_players = 14; MatchEnded last_match = 15; string version_removed_ticket_id = 16; }
 // How the player's last match ended: for them only, until their next one opens or a day is over.
 // winning_team counts only with TEAM_WON, and like own_team it is a team_index. left: they are held
 // to have left it. host_lost: its server never reported a result.

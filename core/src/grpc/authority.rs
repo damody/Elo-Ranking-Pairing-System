@@ -115,6 +115,7 @@ pub(super) struct AuthorityState {
     pub(super) player_party: BTreeMap<PlayerId, PartyId>,
     pub(super) invites: InviteStore,
     pub(super) tickets: BTreeMap<PartyId, TicketRecord>,
+    pub(super) version_removals: BTreeMap<PartyId, (u64, TicketId)>,
     pub(super) request_cache: BTreeMap<PlayerId, VecDeque<(String, pb::OperationResult)>>,
     /// Shared, because every place in a queue is allocated ahead and an event is large.
     pub(super) events: BTreeMap<PlayerId, broadcast::Sender<Arc<pb::ClientEvent>>>,
@@ -195,6 +196,7 @@ impl AuthorityState {
             player_party: BTreeMap::new(),
             invites: InviteStore::default(),
             tickets: BTreeMap::new(),
+            version_removals: BTreeMap::new(),
             request_cache: BTreeMap::new(),
             events: BTreeMap::new(),
             registry: Registry::default(),
@@ -395,7 +397,7 @@ impl AuthorityState {
             ticket.is_some_and(|ticket| ticket.version != version)
         });
         if let Some(party) = queued {
-            self.leave_queue(party);
+            self.remove_outdated_ticket(party);
         }
         self.versions.insert(player, version);
     }
@@ -557,6 +559,13 @@ impl AuthorityState {
             self.leave_queue(party_id);
         }
     }
+    fn remove_outdated_ticket(&mut self, party_id: PartyId) {
+        let Some(ticket) = self.tickets.get(&party_id).map(|t| t.id) else { return };
+        self.leave_queue(party_id);
+        if let Some(party) = self.parties.get(&party_id) {
+            self.version_removals.insert(party_id, (party.revision, ticket));
+        }
+    }
     /// Takes a waiting party out of the queue; does nothing for any other party.
     pub(super) fn leave_queue(&mut self, party_id: PartyId) {
         if self.tickets.remove(&party_id).is_none() {
@@ -582,6 +591,7 @@ impl AuthorityState {
         self.player_party.remove(&player);
         if empty {
             self.parties.remove(&party_id);
+            self.version_removals.remove(&party_id);
         } else {
             self.emit_party(party_id);
         }
@@ -982,6 +992,10 @@ impl AuthorityState {
                 })
                 .collect(),
             last_match: self.last_match_view(player),
+            version_removed_ticket_id: text(party.and_then(|p| {
+                let (revision, ticket) = self.version_removals.get(&p.id)?;
+                (*revision == p.revision && p.state == PartyState::Idle).then(|| ticket.to_string())
+            })),
         }
     }
     fn last_match_view(&self, player: PlayerId) -> Option<pb::MatchEnded> {
@@ -1168,7 +1182,7 @@ impl AuthorityState {
             .map(|(party, _)| *party)
             .collect();
         for party in outdated {
-            self.leave_queue(party);
+            self.remove_outdated_ticket(party);
         }
         let queues: BTreeSet<_> = self
             .tickets

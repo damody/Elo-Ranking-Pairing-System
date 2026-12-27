@@ -184,6 +184,8 @@ pub struct State {
     pub queued_since_ms: Option<i64>,
     /// How the last match ended, until the next one opens or a day is over.
     pub last_match: Option<Ended>,
+    /// Only set for a version removal at the current party revision.
+    pub version_removed_ticket_id: Option<String>,
 }
 /// How a match ended for this player.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -726,6 +728,7 @@ fn state(v: pb::ClientState) -> State {
         current_match: v.current_match.and_then(match_info),
         queued_since_ms: (v.queued_since_ms > 0).then_some(v.queued_since_ms),
         last_match: v.last_match.and_then(ended),
+        version_removed_ticket_id: nonempty(v.version_removed_ticket_id),
     }
 }
 /// `None` for an outcome this version does not know.
@@ -827,6 +830,7 @@ mod tests {
     fn empty_state_ids_are_none() {
         let s = state(pb::ClientState::default());
         assert!(s.ticket_id.is_none());
+        assert!(s.version_removed_ticket_id.is_none());
         assert!(s.match_id.is_none());
         assert!(s.profile.is_none());
         assert!(s.credit_suspended_until_ms.is_none());
