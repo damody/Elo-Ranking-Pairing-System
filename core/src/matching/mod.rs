@@ -4,6 +4,7 @@ pub mod bucket;
 pub mod claim;
 pub mod dispatcher;
 pub mod engine;
+mod few;
 pub mod five_v_five;
 pub mod free_for_all;
 pub mod one_v_one;
@@ -13,6 +14,7 @@ use crate::{
     components::QueueMode,
     id::{PartyId, PlayerId, TicketId},
 };
+use std::sync::Arc;
 
 pub const FIVE_V_FIVE_MIRROR_SECONDS: u64 = 60;
 pub const FIVE_V_FIVE_PARTY_BONUSES: [i32; 4] = [5, 10, 20, 30];
@@ -33,16 +35,18 @@ impl Default for MatchPolicy {
         }
     }
 }
+/// Every round looks at a fresh copy of the queue, so what a party keeps while it waits is
+/// shared instead of copied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartyTicket {
     pub id: TicketId,
     pub party: PartyId,
-    pub members: Vec<PlayerId>,
-    pub ratings: Vec<i32>,
+    pub members: Arc<[PlayerId]>,
+    pub ratings: Arc<[i32]>,
     pub effective_rating: i32,
     pub enqueued_at: u64,
     pub revision: u64,
-    pub region: String,
+    pub region: Arc<str>,
     pub mode: QueueMode,
     pub search_delta: i32,
     pub wait_seconds: u64,

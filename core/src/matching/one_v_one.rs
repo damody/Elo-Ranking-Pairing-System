@@ -4,7 +4,7 @@ pub fn build(t: &[PartyTicket]) -> Vec<Candidate> {
         .iter()
         .filter(|ticket| ticket.members.len() == 1)
         .collect();
-    ordered.sort_by_key(|ticket| (ticket.effective_rating, ticket.enqueued_at, ticket.id));
+    ordered.sort_unstable_by_key(|ticket| (ticket.effective_rating, ticket.enqueued_at, ticket.id));
     let mut out = Vec::new();
     for pair in ordered.windows(2) {
         let (a, b) = (pair[0], pair[1]);
@@ -17,7 +17,7 @@ pub fn build(t: &[PartyTicket]) -> Vec<Candidate> {
         }
         out.push(Candidate {
             tickets: vec![a.id, b.id],
-            teams: vec![a.members.clone(), b.members.clone()],
+            teams: vec![a.members.to_vec(), b.members.to_vec()],
             oldest_enqueued_at: a.enqueued_at.min(b.enqueued_at),
             quality_key: (diff, 0, 0),
             owner_shard: 0,

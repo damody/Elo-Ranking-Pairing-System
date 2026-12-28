@@ -7,11 +7,13 @@ pub struct Claims {
 }
 impl Claims {
     pub fn commit(&mut self, c: &Candidate, valid: impl Fn(TicketId) -> bool) -> bool {
-        let ids = c.stable_ticket_ids();
-        if ids.iter().any(|id| self.active.contains(id) || !valid(*id)) {
+        if c.tickets
+            .iter()
+            .any(|id| self.active.contains(id) || !valid(*id))
+        {
             return false;
         }
-        self.active.extend(ids);
+        self.active.extend(c.tickets.iter().copied());
         true
     }
     pub fn len(&self) -> usize {

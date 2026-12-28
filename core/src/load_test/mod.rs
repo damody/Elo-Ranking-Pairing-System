@@ -431,8 +431,8 @@ fn candidate_for(group: &[&Party], mode: QueueMode) -> Option<crate::matching::C
                 party.id.as_uuid().as_u128() ^ index as u128,
             )),
             party: party.id,
-            members: party.players.clone(),
-            ratings: vec![party.rating; party.players.len()],
+            members: party.players.as_slice().into(),
+            ratings: party.players.iter().map(|_| party.rating).collect(),
             effective_rating: if mode == QueueMode::FiveVsFive {
                 party.rating + crate::matching::five_v_five_party_bonus(party.players.len())
             } else {
@@ -440,7 +440,7 @@ fn candidate_for(group: &[&Party], mode: QueueMode) -> Option<crate::matching::C
             },
             enqueued_at: index as u64,
             revision: 1,
-            region: party.region.clone(),
+            region: party.region.as_str().into(),
             mode,
             search_delta: 600,
             wait_seconds: 0,

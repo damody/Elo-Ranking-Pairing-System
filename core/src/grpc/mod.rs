@@ -378,7 +378,11 @@ impl ServerTokenValidator for DevelopmentTokenValidator {
 pub struct DeviceTokenValidator;
 impl TokenValidator for DeviceTokenValidator {
     fn validate(&self, token: &str) -> Result<PlayerId, Status> {
-        let random = token.bytes().collect::<BTreeSet<_>>().len() >= 8;
+        let mut seen = [false; 256];
+        token
+            .bytes()
+            .for_each(|byte| seen[usize::from(byte)] = true);
+        let random = seen.iter().filter(|seen| **seen).count() >= 8;
         if !(32..=256).contains(&token.len()) || !random {
             return Err(Status::unauthenticated(
                 "the device secret must be 32 to 256 random characters",

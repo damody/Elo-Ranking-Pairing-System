@@ -3,7 +3,10 @@
 use crate::id::*;
 use serde::{Deserialize, Serialize};
 use specs::{Component, DenseVecStorage};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QueueMode {
@@ -83,8 +86,8 @@ pub struct TicketRegions(pub Vec<String>);
 #[derive(Clone, Debug, Component)]
 #[storage(DenseVecStorage)]
 pub struct TicketRoster {
-    pub members: Vec<PlayerId>,
-    pub ratings: Vec<i32>,
+    pub members: Arc<[PlayerId]>,
+    pub ratings: Arc<[i32]>,
     pub effective_rating: i32,
     pub revision: u64,
 }

@@ -160,19 +160,13 @@ pub fn validate_party_enqueue(
     minimum_credit: u8,
 ) -> Result<BTreeSet<String>, PartyError> {
     party.validate_enqueue(mode)?;
-    let states: Vec<_> = party.members.iter().map(|id| members.get(id)).collect();
-    if states
-        .iter()
+    let states = || party.members.iter().map(|id| members.get(id));
+    if states()
         .any(|state| state.is_none_or(|v| !v.online || v.credit < minimum_credit || v.active))
     {
         return Err(PartyError::Frozen);
     }
-    region_intersection(
-        &states
-            .into_iter()
-            .map(|state| state.unwrap().regions.clone())
-            .collect::<Vec<_>>(),
-    )
+    common_regions(states().flatten().map(|state| &state.regions))
 }
 #[derive(Clone, Debug)]
 pub struct Invite {
@@ -224,13 +218,19 @@ impl InviteStore {
     }
 }
 pub fn region_intersection(regions: &[BTreeSet<String>]) -> Result<BTreeSet<String>, PartyError> {
-    let Some(first) = regions.first() else {
+    common_regions(regions)
+}
+fn common_regions<'a>(
+    regions: impl IntoIterator<Item = &'a BTreeSet<String>>,
+) -> Result<BTreeSet<String>, PartyError> {
+    let mut regions = regions.into_iter();
+    let Some(first) = regions.next() else {
         return Err(PartyError::NoCommonRegion);
     };
-    let result = regions
-        .iter()
-        .skip(1)
-        .fold(first.clone(), |a, b| a.intersection(b).cloned().collect());
+    let mut result = first.clone();
+    for other in regions {
+        result.retain(|region| other.contains(region));
+    }
     if result.is_empty() {
         Err(PartyError::NoCommonRegion)
     } else {

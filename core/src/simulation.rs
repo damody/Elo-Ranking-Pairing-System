@@ -17,6 +17,7 @@ use crate::{
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap},
+    sync::Arc,
 };
 
 #[derive(Clone, Debug)]
@@ -443,7 +444,7 @@ fn ticket(
 ) -> Option<PartyTicket> {
     let id = |value: usize| uuid::Uuid::from_u128(value as u128 + 1);
     let members = &groups[waiting.group];
-    let ratings: Vec<i32> = members.iter().map(|p| players[*p].rating).collect();
+    let ratings: Arc<[i32]> = members.iter().map(|p| players[*p].rating).collect();
     let wait_seconds = now - waiting.since;
     Some(PartyTicket {
         id: TicketId::from_uuid(id(index)),
@@ -463,7 +464,7 @@ fn ticket(
         ratings,
         enqueued_at: waiting.order,
         revision: 0,
-        region: String::new(),
+        region: Arc::default(),
         mode: QueueMode::FiveVsFive,
         search_delta: search_delta(
             config.initial_elo_delta,

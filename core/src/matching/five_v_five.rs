@@ -11,7 +11,7 @@ fn structure(group: &[usize], tickets: &[PartyTicket]) -> [u8; 5] {
 fn raw_rating_total(group: &[usize], tickets: &[PartyTicket]) -> i64 {
     group
         .iter()
-        .flat_map(|index| &tickets[*index].ratings)
+        .flat_map(|index| tickets[*index].ratings.iter())
         .map(|rating| i64::from(*rating))
         .sum()
 }
@@ -54,22 +54,23 @@ fn subsets(t: &[PartyTicket], target: usize, budget: usize) -> Vec<Vec<usize>> {
     go(t, 0, target, &mut Vec::new(), &mut out, budget);
     out
 }
-/// Teams `a` and `b` (ticket indices, five players each) as a candidate, or `None` when the
+/// Whether two parties of this team do not want to play together.
+pub(super) fn at_odds(team: &[usize], t: &[PartyTicket]) -> bool {
+    let pairs = team.iter().enumerate();
+    pairs
+        .flat_map(|(at, one)| team[at + 1..].iter().map(move |other| (one, other)))
+        .any(|(one, other)| t[*one].avoids(&t[*other]))
+}
+/// How good teams `a` and `b` (ticket indices, five players each) fit, or `None` when the
 /// 5v5 rules forbid the pairing. Every 5v5 match goes through this check.
-pub(super) fn candidate(
+pub(super) fn quality(
     a: &[usize],
     b: &[usize],
     t: &[PartyTicket],
     policy: &MatchPolicy,
-) -> Option<Candidate> {
+) -> Option<(i32, i32, i32)> {
     let selected = || a.iter().chain(b).map(|index| &t[*index]);
-    let at_odds = |group: &[usize]| {
-        let pairs = group.iter().enumerate();
-        pairs
-            .flat_map(|(at, one)| group[at + 1..].iter().map(move |other| (one, other)))
-            .any(|(one, other)| t[*one].avoids(&t[*other]))
-    };
-    if at_odds(a) || at_odds(b) {
+    if at_odds(a, t) || at_odds(b, t) {
         return None;
     }
     let left_structure = structure(a, t);
@@ -93,12 +94,6 @@ pub(super) fn candidate(
     if i64::from(maximum) - i64::from(minimum) > i64::from(allowed) {
         return None;
     }
-    let team = |group: &[usize]| -> Vec<_> {
-        group
-            .iter()
-            .flat_map(|index| t[*index].members.iter().copied())
-            .collect()
-    };
     let mean = |group: &[usize]| {
         group
             .iter()
@@ -115,21 +110,41 @@ pub(super) fn candidate(
         })
         .sum::<i64>()
         .min(i64::from(i32::MAX)) as i32;
-    Some(Candidate {
-        tickets: selected().map(|ticket| ticket.id).collect(),
+    Some((
+        (mean(a) - mean(b)).abs().min(i64::from(i32::MAX)) as i32,
+        dispersion,
+        left_structure
+            .iter()
+            .zip(right_structure)
+            .map(|(left, right)| (i32::from(*left) - i32::from(right)).abs())
+            .sum(),
+    ))
+}
+/// The match of two teams given as ticket indices.
+pub(super) fn assemble(
+    a: &[usize],
+    b: &[usize],
+    t: &[PartyTicket],
+    quality_key: (i32, i32, i32),
+) -> Candidate {
+    let selected = || a.iter().chain(b).map(|index| &t[*index]);
+    let team = |group: &[usize]| {
+        let size = group.iter().map(|index| t[*index].members.len()).sum();
+        let mut team = Vec::with_capacity(size);
+        for index in group {
+            team.extend_from_slice(&t[*index].members);
+        }
+        team
+    };
+    let mut tickets = Vec::with_capacity(a.len() + b.len());
+    tickets.extend(selected().map(|ticket| ticket.id));
+    Candidate {
+        tickets,
         teams: vec![team(a), team(b)],
-        oldest_enqueued_at: selected().map(|ticket| ticket.enqueued_at).min()?,
-        quality_key: (
-            (mean(a) - mean(b)).abs().min(i64::from(i32::MAX)) as i32,
-            dispersion,
-            left_structure
-                .iter()
-                .zip(right_structure)
-                .map(|(left, right)| (i32::from(*left) - i32::from(right)).abs())
-                .sum(),
-        ),
+        oldest_enqueued_at: selected().map(|t| t.enqueued_at).min().unwrap_or(0),
+        quality_key,
         owner_shard: 0,
-    })
+    }
 }
 
 /// Exhaustive reference builder: every legal pairing, up to `budget` groups. It degrades to
@@ -144,7 +159,7 @@ pub fn build(t: &[PartyTicket], budget: usize) -> Vec<Candidate> {
             if a.iter().any(|i| b.contains(i)) {
                 continue;
             }
-            out.extend(candidate(a, b, t, &policy));
+            out.extend(quality(a, b, t, &policy).map(|quality| assemble(a, b, t, quality)));
             if out.len() >= budget {
                 return out;
             }

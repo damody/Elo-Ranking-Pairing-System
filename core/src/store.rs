@@ -9,6 +9,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use parking_lot::Mutex;
+use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -217,6 +218,18 @@ impl Inner {
         Ok(())
     }
 }
+/// [`Changes`] with a single entry, borrowed: the whole content passes through here every time
+/// the file is tidied. Reads back as `Changes`.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Line<'a> {
+    Profiles(BTreeMap<&'a PlayerId, &'a PlayerProfile>),
+    Opened([&'a MatchRecord; 1]),
+}
+fn write_line(out: &mut impl Write, line: &Line) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, line)?;
+    out.write_all(b"\n")
+}
 impl Data {
     fn apply(&mut self, changes: Changes) {
         self.profiles.extend(changes.profiles);
@@ -260,26 +273,20 @@ impl Data {
         let temporary = path.with_extension("new");
         let mut out = io::BufWriter::new(File::create(&temporary)?);
         let mut lines = 0;
-        let mut step = |changes: Changes| -> io::Result<()> {
-            serde_json::to_writer(&mut out, &changes)?;
-            lines += 1;
-            out.write_all(b"\n")
-        };
         let now = crate::clock::Clock::system().now_ms();
         for profile in self.profiles.values_mut() {
             profile.last_match.take_if(|last| !last.recent(now));
         }
         for (player, profile) in &self.profiles {
-            step(Changes {
-                profiles: BTreeMap::from([(*player, profile.clone())]),
-                ..Default::default()
-            })?;
+            write_line(
+                &mut out,
+                &Line::Profiles(BTreeMap::from([(player, profile)])),
+            )?;
+            lines += 1;
         }
         for record in self.matches.values() {
-            step(Changes {
-                opened: vec![record.clone()],
-                ..Default::default()
-            })?;
+            write_line(&mut out, &Line::Opened([record]))?;
+            lines += 1;
         }
         out.into_inner()
             .map_err(|error| error.into_error())?
@@ -327,12 +334,10 @@ impl PlayerProfileProvider for FileStore {
         let mut out = Vec::new();
         for (player, mut profile) in profiles {
             profile.last_match = None;
-            let step = Changes {
-                profiles: BTreeMap::from([(player, profile)]),
-                ..Default::default()
-            };
-            serde_json::to_writer(&mut out, &step)?;
-            out.push(b'\n');
+            write_line(
+                &mut out,
+                &Line::Profiles(BTreeMap::from([(&player, &profile)])),
+            )?;
         }
         Ok(out)
     }

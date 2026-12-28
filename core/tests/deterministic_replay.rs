@@ -9,8 +9,8 @@ fn fixture() -> CandidateSnapshot {
             .map(|i| PartyTicket {
                 id: TicketId::from_uuid(uuid::Uuid::from_u128(i + 1)),
                 party: PartyId::from_uuid(uuid::Uuid::from_u128(100 + i)),
-                members: vec![PlayerId::from_uuid(uuid::Uuid::from_u128(1000 + i))],
-                ratings: vec![1000 + i as i32],
+                members: [PlayerId::from_uuid(uuid::Uuid::from_u128(1000 + i))].into(),
+                ratings: [1000 + i as i32].into(),
                 effective_rating: 1000 + i as i32,
                 enqueued_at: i as u64,
                 revision: 0,

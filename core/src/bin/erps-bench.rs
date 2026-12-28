@@ -569,7 +569,7 @@ fn rounds(players: usize) {
                     600,
                 )
                 .unwrap_or(rating),
-                ratings,
+                ratings: ratings.into(),
                 enqueued_at: 1_000_000 - wait_seconds,
                 revision: 0,
                 region: "tw".into(),

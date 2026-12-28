@@ -53,13 +53,14 @@ pub fn one_vs_one(
 /// Updates teams under the established K factor. Use `team_update_with_completed`
 /// when each player's match history is available.
 pub fn team_update(winners: &[i32], losers: &[i32], p: RatingPolicy) -> (Vec<i32>, Vec<i32>) {
-    team_update_with_completed(
-        winners,
-        losers,
-        &vec![p.provisional_matches; winners.len()],
-        &vec![p.provisional_matches; losers.len()],
-        p,
-    )
+    let (wa, la) = (mean(winners), mean(losers));
+    let update = |ratings: &[i32], opponent: i32, actual: f64| {
+        ratings
+            .iter()
+            .map(|rating| *rating + delta(*rating, opponent, actual, p.provisional_matches, p))
+            .collect()
+    };
+    (update(winners, la, 1.0), update(losers, wa, 0.0))
 }
 
 pub fn team_update_with_completed(
@@ -107,8 +108,7 @@ pub struct Side<'a> {
 }
 impl Side<'_> {
     fn mean(&self) -> i32 {
-        let all: Vec<i32> = self.ratings.iter().chain(self.bots).copied().collect();
-        mean(&all)
+        mean(self.ratings.iter().chain(self.bots))
     }
 }
 /// Rating changes of `side` for a result of `score` (1 win, 0.5 draw, 0 loss).
@@ -119,18 +119,28 @@ pub fn team_deltas(
     basis: RatingBasis,
     p: RatingPolicy,
 ) -> Vec<i32> {
+    deltas(side, other, basis, p)
+        .map(|delta| delta(score))
+        .collect()
+}
+/// The rating change of each player of `side`, for a score still to be given.
+fn deltas<'a>(
+    side: Side<'a>,
+    other: Side,
+    basis: RatingBasis,
+    p: RatingPolicy,
+) -> impl Iterator<Item = impl Fn(f64) -> i32 + 'a> + 'a {
     let (own, opponent) = (side.mean(), other.mean());
     side.ratings
         .iter()
         .zip(side.completed)
-        .map(|(rating, completed)| {
+        .map(move |(rating, completed)| {
             let strength = match basis {
                 RatingBasis::Player => *rating,
                 RatingBasis::Team => own,
             };
-            delta(strength, opponent, score, *completed, p)
+            move |score| delta(strength, opponent, score, *completed, p)
         })
-        .collect()
 }
 /// Rating changes of a two-team match, or `None` when only one side had people: beating bots
 /// alone says nothing about a player.
@@ -159,18 +169,15 @@ pub fn two_team_deltas(
             Some(_) => 0.0,
             None => 0.5,
         };
-        let normal = team_deltas(own, other, score, basis, p);
-        let loss = team_deltas(own, other, 0.0, basis, p);
         let short_handed = left[team].contains(&true);
-        normal
-            .iter()
-            .zip(loss)
+        deltas(own, other, basis, p)
             .zip(left[team])
-            .map(|((normal, loss), left)| {
-                let change = match (*left, short_handed && *normal < 0) {
-                    (true, _) => f64::from(loss),
-                    (false, true) => f64::from(*normal) * leaver_team_loss_scale,
-                    (false, false) => f64::from(*normal),
+            .map(|(delta, left)| {
+                let normal = delta(score);
+                let change = match (*left, short_handed && normal < 0) {
+                    (true, _) => f64::from(delta(0.0)),
+                    (false, true) => f64::from(normal) * leaver_team_loss_scale,
+                    (false, false) => f64::from(normal),
                 };
                 (change * weight).round() as i32
             })
@@ -205,11 +212,14 @@ pub fn free_for_all(ratings: &[i32], ranks: &[u8], p: RatingPolicy) -> Vec<i32> 
 pub fn default_rating(_: QueueMode) -> i32 {
     1000
 }
-fn mean(values: &[i32]) -> i32 {
-    if values.is_empty() {
+fn mean<'a>(values: impl IntoIterator<Item = &'a i32>) -> i32 {
+    let (sum, count) = values.into_iter().fold((0i64, 0i64), |(sum, count), x| {
+        (sum + i64::from(*x), count + 1)
+    });
+    if count == 0 {
         0
     } else {
-        (values.iter().map(|x| *x as i64).sum::<i64>() / values.len() as i64) as i32
+        (sum / count) as i32
     }
 }
 

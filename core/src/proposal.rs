@@ -39,6 +39,15 @@ impl Proposal {
         now: u64,
         timeout: u64,
     ) -> Self {
+        Self::from_owned_candidate(c.clone(), parties, now, timeout)
+    }
+    /// [`Self::from_candidate`] for a candidate nobody needs afterwards.
+    pub fn from_owned_candidate(
+        c: Candidate,
+        parties: BTreeMap<PlayerId, PartyId>,
+        now: u64,
+        timeout: u64,
+    ) -> Self {
         let responses = c
             .teams
             .iter()
@@ -47,8 +56,6 @@ impl Proposal {
             .collect();
         Self {
             id: ProposalId::new(),
-            tickets: c.tickets.clone(),
-            teams: c.teams.clone(),
             parties,
             responses,
             deadline: now.saturating_add(timeout),
@@ -58,6 +65,8 @@ impl Proposal {
                 (_, 10) => QueueMode::FiveVsFive,
                 _ => QueueMode::OneVsOne,
             },
+            tickets: c.tickets,
+            teams: c.teams,
             bots: Vec::new(),
         }
     }

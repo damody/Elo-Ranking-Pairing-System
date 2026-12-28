@@ -11,14 +11,14 @@ pub struct CommandEnvelope<T> {
 }
 #[derive(Default)]
 pub struct RequestCache<R> {
-    results: BTreeMap<(SessionId, String), R>,
+    results: BTreeMap<SessionId, BTreeMap<String, R>>,
 }
 impl<R: Clone> RequestCache<R> {
     pub fn get(&self, s: SessionId, r: &str) -> Option<R> {
-        self.results.get(&(s, r.into())).cloned()
+        self.results.get(&s)?.get(r).cloned()
     }
     pub fn record(&mut self, s: SessionId, r: String, v: R) -> R {
-        self.results.insert((s, r), v.clone());
+        self.results.entry(s).or_default().insert(r, v.clone());
         v
     }
 }

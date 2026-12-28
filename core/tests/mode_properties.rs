@@ -9,7 +9,7 @@ fn ticket(size: usize, rating: i32, at: u64, mode: QueueMode) -> PartyTicket {
         id: TicketId::new(),
         party: PartyId::new(),
         members: (0..size).map(|_| PlayerId::new()).collect(),
-        ratings: vec![rating; size],
+        ratings: vec![rating; size].into(),
         effective_rating: matching::effective_rating_for_mode(
             mode,
             &vec![rating; size],
@@ -149,7 +149,7 @@ fn five_v_five_cross_structure_waits_sixty_seconds_and_requires_compensating_elo
         "11 raw Elo points cannot offset the 12 point weighted party advantage"
     );
     for ticket in &mut tickets[2..] {
-        ticket.ratings.fill(1012);
+        ticket.ratings = ticket.ratings.iter().map(|_| 1012).collect();
         ticket.effective_rating =
             matching::effective_rating_for_mode(QueueMode::FiveVsFive, &ticket.ratings, 10, 1, 600)
                 .unwrap();

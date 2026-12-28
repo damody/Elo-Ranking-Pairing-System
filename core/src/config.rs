@@ -364,8 +364,8 @@ mod tests {
     }
     #[test]
     fn shipped_development_config_loads_and_defines_all_mode_costs() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/development.toml");
-        let config = ErpsConfig::load(path).unwrap();
+        // Tests run in the folder of their package.
+        let config = ErpsConfig::load("../config/development.toml").unwrap();
         assert!(config.allow_development_plaintext);
         let standard = &config.server_classes["standard"];
         assert_eq!(standard.max_instances, 20);
@@ -420,8 +420,8 @@ mod tests {
     }
     #[test]
     fn shipped_production_example_is_tls_only_and_has_trusted_server_classes() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/production.example.toml");
-        let config = ErpsConfig::load(path).unwrap();
+        // Tests run in the folder of their package.
+        let config = ErpsConfig::load("../config/production.example.toml").unwrap();
         assert!(!config.allow_development_plaintext);
         assert_eq!(config.player_auth, PlayerAuth::Account);
         assert!(config.tls_certificate_path.is_some());

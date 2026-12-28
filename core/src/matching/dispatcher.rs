@@ -36,7 +36,7 @@ where
     let mut owners = BTreeSet::new();
     for ticket in &snapshot.tickets {
         owners.insert((
-            ticket.region.clone(),
+            &*ticket.region,
             ticket.mode,
             ticket.effective_rating.div_euclid(100),
         ));
@@ -48,7 +48,7 @@ where
             let tickets = snapshot
                 .tickets
                 .iter()
-                .filter(|ticket| ticket.region == region && ticket.mode == mode)
+                .filter(|ticket| *ticket.region == *region && ticket.mode == mode)
                 .filter(|ticket| {
                     let ticket_bucket = ticket.effective_rating.div_euclid(100);
                     let halo = (ticket.search_delta.max(0) + 99) / 100;
@@ -103,18 +103,11 @@ where
 }
 pub fn sort_candidates(items: &mut [Candidate]) {
     items.sort_by(|a, b| {
-        (
-            a.oldest_enqueued_at,
-            a.quality_key,
-            a.owner_shard,
-            a.stable_ticket_ids(),
-        )
-            .cmp(&(
-                b.oldest_enqueued_at,
-                b.quality_key,
-                b.owner_shard,
-                b.stable_ticket_ids(),
-            ))
+        let key = |c: &Candidate| (c.oldest_enqueued_at, c.quality_key, c.owner_shard);
+        // The tickets only matter, and only cost memory, when all else is equal.
+        key(a)
+            .cmp(&key(b))
+            .then_with(|| a.stable_ticket_ids().cmp(&b.stable_ticket_ids()))
     })
 }
 #[cfg(test)]

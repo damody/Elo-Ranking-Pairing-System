@@ -108,7 +108,7 @@ impl Registry {
             || server.region.trim().is_empty()
             || server.modes.is_empty()
             || server.mode_costs.is_empty()
-            || server.modes != server.mode_costs.keys().copied().collect()
+            || !server.modes.iter().eq(server.mode_costs.keys())
             || server.capacity_total == 0
             || server.capacity_total > limits.max_capacity
             || server.max_instances == 0

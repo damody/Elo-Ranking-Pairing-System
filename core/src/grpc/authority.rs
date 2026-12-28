@@ -274,7 +274,7 @@ impl AuthorityState {
                 owner_shard: 0,
             };
             self.claims.commit(&candidate, |_| true);
-            let mut proposal = Proposal::from_candidate(&candidate, record.parties, now, 0);
+            let mut proposal = Proposal::from_owned_candidate(candidate, record.parties, now, 0);
             proposal.id = ProposalId::from_uuid(self.next_uuid(3));
             proposal.state = ProposalState::AwaitingPlacement;
             proposal.mode = record.mode;
@@ -769,17 +769,25 @@ impl AuthorityState {
         if label.is_some() && known.is_none() && list.len() >= self.config.maximum_blocked_players {
             return Err(Status::failed_precondition("the block list is full"));
         }
-        let before = list.clone();
-        match (
+        let changed = match (
             label.map(|label| crate::profile::Blocked::new(other, label)),
             known,
         ) {
-            (Some(entry), Some(at)) => list[at] = entry,
-            (Some(entry), None) => list.push(entry),
-            (None, Some(at)) => drop(list.remove(at)),
-            (None, None) => {}
-        }
-        let changed = *list != before;
+            (Some(entry), Some(at)) => {
+                let changed = list[at] != entry;
+                list[at] = entry;
+                changed
+            }
+            (Some(entry), None) => {
+                list.push(entry);
+                true
+            }
+            (None, Some(at)) => {
+                list.remove(at);
+                true
+            }
+            (None, None) => false,
+        };
         if list.is_empty() {
             self.blocked.remove(&player);
         }
@@ -1084,8 +1092,8 @@ impl AuthorityState {
                 })
                 .with(ecs::TicketState::Queued)
                 .with(ecs::TicketRoster {
-                    members: party.members.clone(),
-                    ratings,
+                    members: party.members.as_slice().into(),
+                    ratings: ratings.into(),
                     effective_rating: rating,
                     revision: party.revision,
                 })
@@ -1118,8 +1126,18 @@ impl AuthorityState {
     }
     /// Parties that can be matched right now. A party with an absent member keeps its place
     /// in the queue but must not hold up the others.
+    #[cfg(test)]
     pub(super) fn ecs_tickets(&self, mode: QueueMode, region: &str) -> Vec<PartyTicket> {
+        self.ecs_tickets_where(mode, region, |_| true)
+    }
+    fn ecs_tickets_where(
+        &self,
+        mode: QueueMode,
+        region: &str,
+        wanted: impl Fn(&TicketRecord) -> bool,
+    ) -> Vec<PartyTicket> {
         let now = self.now_ms();
+        let shared_region: Arc<str> = region.into();
         let ids = self.world.read_storage::<ecs::TicketIdentity>();
         let parties = self.world.read_storage::<ecs::PartyIdentity>();
         let modes = self.world.read_storage::<ecs::TicketMode>();
@@ -1138,7 +1156,7 @@ impl AuthorityState {
                     })
             })
             .filter_map(|(id, party, _, _, enqueued, roster)| {
-                let ticket = self.tickets.get(&party.0)?;
+                let ticket = self.tickets.get(&party.0).filter(|ticket| wanted(ticket))?;
                 let wait_seconds = now.saturating_sub(ticket.queued_since_ms) / 1000;
                 Some(PartyTicket {
                     id: id.0,
@@ -1148,7 +1166,7 @@ impl AuthorityState {
                     effective_rating: roster.effective_rating,
                     enqueued_at: enqueued.0,
                     revision: roster.revision,
-                    region: region.to_owned(),
+                    region: shared_region.clone(),
                     mode,
                     search_delta: self.search_delta(wait_seconds),
                     wait_seconds,
@@ -1191,8 +1209,13 @@ impl AuthorityState {
                 ticket
                     .regions
                     .iter()
-                    .map(move |region| (ticket.mode, region.clone()))
+                    .map(move |region| (ticket.mode, region.as_str()))
             })
+            .collect();
+        // Few queues hold many tickets, so only the queues are copied.
+        let queues: Vec<_> = queues
+            .into_iter()
+            .map(|(mode, region)| (mode, region.to_owned()))
             .collect();
         for (mode, region) in queues {
             self.attempt_match_batch(mode, &region);
@@ -1200,20 +1223,21 @@ impl AuthorityState {
         self.observe_load();
     }
     fn observe_load(&self) {
-        let mut snapshot = self.metrics.lifecycle.write();
-        snapshot.queue_players.clear();
+        let mut queue_players = BTreeMap::<_, u64>::new();
         for (party_id, ticket) in &self.tickets {
             let players = self.parties.get(party_id).map_or(0, |p| p.members.len());
             for region in &ticket.regions {
-                *snapshot
-                    .queue_players
-                    .entry(crate::metrics::QueueLabel {
-                        mode: ticket.mode,
-                        region: region.clone(),
-                    })
+                *queue_players
+                    .entry((ticket.mode, region.as_str()))
                     .or_default() += players as u64;
             }
         }
+        let queue_players = queue_players.into_iter().map(|((mode, region), players)| {
+            let region = region.to_owned();
+            (crate::metrics::QueueLabel { mode, region }, players)
+        });
+        let mut snapshot = self.metrics.lifecycle.write();
+        snapshot.queue_players = queue_players.collect();
         let servers = || self.registry.servers.values();
         let instances = |state| {
             servers()
@@ -1265,12 +1289,13 @@ impl AuthorityState {
         let queued = |ticket: &&TicketRecord| {
             ticket.mode == mode && ticket.regions.iter().any(|name| name == region)
         };
-        let versions: BTreeSet<String> = self
+        let versions: BTreeSet<&str> = self
             .tickets
             .values()
             .filter(queued)
-            .map(|ticket| ticket.version.clone())
+            .map(|ticket| ticket.version.as_str())
             .collect();
+        let versions: Vec<String> = versions.into_iter().map(str::to_owned).collect();
         versions
             .iter()
             .map(|version| self.match_version(mode, region, version))
@@ -1283,11 +1308,7 @@ impl AuthorityState {
         }
         let started = std::time::Instant::now();
         self.rebuild_ecs();
-        let mut tickets = self.ecs_tickets(mode, region);
-        tickets.retain(|ticket| {
-            let ticket = self.tickets.get(&ticket.party);
-            ticket.is_some_and(|ticket| ticket.version == version)
-        });
+        let tickets = self.ecs_tickets_where(mode, region, |ticket| ticket.version == version);
         let policy = MatchPolicy {
             mirror_seconds: crate::matching::FIVE_V_FIVE_MIRROR_SECONDS,
             relax_seconds: match self.config.five_v_five_relax_seconds {
@@ -1306,6 +1327,9 @@ impl AuthorityState {
         self.metrics
             .candidate_compute_us
             .observe(started.elapsed().as_micros() as u64);
+        if found.is_empty() {
+            return 0;
+        }
         let parties: BTreeMap<TicketId, PartyId> = tickets
             .iter()
             .map(|ticket| (ticket.id, ticket.party))
@@ -1377,8 +1401,9 @@ impl AuthorityState {
             .filter_map(|id| self.parties.get(id))
             .flat_map(|party| party.members.iter().map(move |player| (*player, party.id)))
             .collect();
-        let mut proposal = Proposal::from_candidate(
-            &candidate,
+        let (gap, dispersion, structure) = candidate.quality_key;
+        let mut proposal = Proposal::from_owned_candidate(
+            candidate,
             owners,
             now,
             self.config.ready_timeout_seconds * 1000,
@@ -1407,15 +1432,15 @@ impl AuthorityState {
             .observe(longest.saturating_mul(1000));
         {
             let mut lifecycle = self.metrics.lifecycle.write();
-            let (gap, dispersion, structure) = candidate.quality_key;
             lifecycle.party_structure_difference_sum += u64::from(structure.unsigned_abs());
             lifecycle.elo_quality_sum +=
                 u64::from(gap.unsigned_abs()) + u64::from(dispersion.unsigned_abs());
         }
         self.proposal_tickets.insert(proposal_id, saved_tickets);
+        let update = Arc::new(proposal_event(&proposal));
         for player in proposal.responses.keys() {
             self.player_proposal.insert(*player, proposal_id);
-            self.send(*player, proposal_event(&proposal));
+            self.send(*player, update.clone());
         }
         self.proposals.insert(proposal_id, proposal);
         self.metrics.matches.add(1);
@@ -2477,13 +2502,11 @@ impl AuthorityState {
             }
             self.lose_match(match_id, now);
             if let Some(proposal) = self.proposals.get(&proposal_id) {
+                let update = Arc::new(event(pb::client_event::Event::ServerLostMatchId(
+                    match_id.to_string(),
+                )));
                 for player in proposal.responses.keys() {
-                    self.send(
-                        *player,
-                        event(pb::client_event::Event::ServerLostMatchId(
-                            match_id.to_string(),
-                        )),
-                    );
+                    self.send(*player, update.clone());
                 }
             }
         }

@@ -85,6 +85,7 @@ pub fn fill(
         .filter(|ticket| (1..=TEAM).contains(&ticket.members.len()))
         .collect();
     waiting.sort_unstable_by_key(|ticket| (ticket.enqueued_at, ticket.id));
+    let mut near = Vec::new();
     while out.len() < limit {
         let Some(first) = waiting
             .iter()
@@ -92,7 +93,7 @@ pub fn fill(
         else {
             break;
         };
-        let group = gather(waiting[first], &waiting, policy);
+        let group = gather(waiting[first], &waiting, &mut near, policy);
         waiting.retain(|ticket| !group.iter().any(|chosen| chosen.id == ticket.id));
         out.push(assemble(&group, policy));
     }
@@ -100,24 +101,26 @@ pub fn fill(
 }
 
 /// The anchor plus the nearest parties that still leave everyone inside their own range.
+/// `near` is only memory to work in.
 fn gather<'a>(
     anchor: &'a PartyTicket,
     waiting: &[&'a PartyTicket],
+    near: &mut Vec<&'a PartyTicket>,
     policy: &BotFillPolicy,
 ) -> Vec<&'a PartyTicket> {
     let distance = |ticket: &PartyTicket| {
         (i64::from(ticket.effective_rating) - i64::from(anchor.effective_rating)).abs()
     };
-    let mut near: Vec<&PartyTicket> = waiting
-        .iter()
-        .copied()
-        .filter(|ticket| ticket.id != anchor.id && ticket.wait_seconds >= policy.join_after_seconds)
-        .collect();
+    near.clear();
+    near.extend(waiting.iter().copied().filter(|ticket| {
+        ticket.id != anchor.id && ticket.wait_seconds >= policy.join_after_seconds
+    }));
     near.sort_unstable_by_key(|ticket| (distance(ticket), ticket.enqueued_at, ticket.id));
-    let mut group = vec![anchor];
+    let mut group = Vec::with_capacity(2 * TEAM);
+    group.push(anchor);
     let (mut low, mut high) = (anchor.effective_rating, anchor.effective_rating);
     let mut accepted = anchor.search_delta;
-    for ticket in near {
+    for ticket in near.iter().copied() {
         if distance(ticket) > i64::from(anchor.search_delta) {
             break;
         }
@@ -147,7 +150,7 @@ fn gather<'a>(
 fn split(group: &[&PartyTicket]) -> Option<u16> {
     let people: usize = group.iter().map(|t| t.members.len()).sum();
     let total: i64 = group.iter().map(|t| weight(t)).sum();
-    let apart = rivals(group);
+    let apart = rivals(group.len(), |at| group[at]);
     (1u16..1 << group.len())
         .step_by(2)
         .filter_map(|chosen| {
@@ -176,12 +179,12 @@ fn split(group: &[&PartyTicket]) -> Option<u16> {
         .map(|(_, _, chosen)| chosen)
 }
 /// Pairs of parties that must not share a team, as membership bits.
-pub(super) fn rivals(group: &[&PartyTicket]) -> Vec<u16> {
+pub(super) fn rivals<'t>(count: usize, party: impl Fn(usize) -> &'t PartyTicket) -> Vec<u16> {
     let mut pairs = Vec::new();
-    for (at, one) in group.iter().enumerate() {
-        for (offset, other) in group[at + 1..].iter().enumerate() {
-            if one.avoids(other) {
-                pairs.push(1 << at | 1 << (at + 1 + offset));
+    for one in 0..count {
+        for other in one + 1..count {
+            if party(one).avoids(party(other)) {
+                pairs.push(1 << one | 1 << other);
             }
         }
     }
@@ -229,13 +232,10 @@ fn assemble(group: &[&PartyTicket], policy: &BotFillPolicy) -> BotMatch {
             ]
         })
         .collect::<Vec<Vec<Bot>>>();
-    let averages: Vec<i64> = sides
-        .iter()
-        .zip(&bots)
-        .map(|(side, bots)| {
-            (sum(side) + bots.iter().map(|b| i64::from(b.rating)).sum::<i64>()) / TEAM as i64
-        })
-        .collect();
+    let averages = [0, 1].map(|team: usize| {
+        let bots = bots[team].iter().map(|b| i64::from(b.rating)).sum::<i64>();
+        (sum(&sides[team]) + bots) / TEAM as i64
+    });
     let ratings = || group.iter().map(|t| t.effective_rating);
     BotMatch {
         candidate: Candidate {

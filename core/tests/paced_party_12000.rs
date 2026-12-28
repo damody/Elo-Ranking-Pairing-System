@@ -111,7 +111,7 @@ fn build_match(
             tickets.push(PartyTicket {
                 id: TicketId::from_uuid(uuid::Uuid::from_u128(1_000_000 + serial)),
                 party: PartyId::from_uuid(uuid::Uuid::from_u128(2_000_000 + serial)),
-                members,
+                members: members.into(),
                 effective_rating: matching::effective_rating_for_mode(
                     QueueMode::FiveVsFive,
                     &party_ratings,
@@ -122,7 +122,7 @@ fn build_match(
                 .unwrap_or_else(|| {
                     panic!("random party rating spread is bounded: {party_ratings:?}")
                 }),
-                ratings: party_ratings,
+                ratings: party_ratings.into(),
                 enqueued_at: second,
                 revision: 1,
                 region: "tw".into(),

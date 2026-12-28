@@ -31,7 +31,7 @@ fn tickets(specs: &[Spec], mode: QueueMode) -> Vec<PartyTicket> {
                 members: (0..size).map(|_| PlayerId::from_uuid(id())).collect(),
                 effective_rating: matching::effective_rating_for_mode(mode, &ratings, 10, 1, 600)
                     .unwrap(),
-                ratings,
+                ratings: ratings.into(),
                 enqueued_at: 10_000 - wait_seconds * 10 + index as u64 % 10,
                 revision: 0,
                 region: "tw".into(),
@@ -57,7 +57,7 @@ fn check(matches: &[Candidate], tickets: &[PartyTicket], mode: QueueMode, policy
             assert!(used.insert(ticket.id), "a party is in two matches");
         }
         let seated: BTreeSet<_> = found.teams.iter().flatten().collect();
-        let members: BTreeSet<_> = group.iter().flat_map(|t| &t.members).collect();
+        let members: BTreeSet<_> = group.iter().flat_map(|t| t.members.iter()).collect();
         assert_eq!(seated, members, "roster differs from the parties");
         let sizes: Vec<_> = found.teams.iter().map(Vec::len).collect();
         assert_eq!(
